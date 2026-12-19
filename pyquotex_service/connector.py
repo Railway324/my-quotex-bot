@@ -65,6 +65,7 @@ class PyQuotexConnector:
         self._email = os.getenv("QUOTEX_EMAIL", "").strip()
         self._password = os.getenv("QUOTEX_PASSWORD", "").strip()
         self._host = os.getenv("QUOTEX_HOST", "").strip() or None
+        self._proxy = os.getenv("QUOTEX_PROXY", "").strip() or None
         self._account_mode = (os.getenv("QUOTEX_ACCOUNT_MODE", "PRACTICE") or "PRACTICE").strip().upper()
         if self._account_mode != "PRACTICE":
             # Enforce demo verification safety until explicitly opted in externally
@@ -106,9 +107,13 @@ class PyQuotexConnector:
             text = text.replace(self._email, "[redacted-email]")
         if self._password:
             text = text.replace(self._password, "[redacted-password]")
+        if self._proxy:
+            text = text.replace(self._proxy, "[redacted-proxy]")
         for sensitive in ("ssid", "cookie", "set-cookie", "authorization", "bearer ", "token="):
             if sensitive in text.lower():
                 return "Authentication or session error (details redacted for security)."
+        if "HTTP 403" in text:
+            return f"{text[:140]} — Quotex/Cloudflare blocked this server IP. Try setting QUOTEX_HOST=qxbroker.com or QUOTEX_PROXY in Render Environment."
         return text[:240]
 
     async def _on_otp_callback(self) -> str:
@@ -185,6 +190,7 @@ class PyQuotexConnector:
                     user_data_dir=self._user_data_dir,
                     asset_default="EURUSD",
                     period_default=60,
+                    proxies=self._proxy,
                     on_otp_callback=self._on_otp_callback,
                 )
                 client.set_account_mode(self._account_mode)

@@ -342,7 +342,20 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       return;
     }
 
-    res.json({ ...upstream.data, liveCatalogue: Boolean(upstream.data.ok) });
+    const upstreamData = upstream.data;
+    if (!upstreamData.ok) {
+      res.json({
+        ...upstreamData,
+        liveCatalogue: false,
+        realMarkets: requestedType === 'OTC' ? [] : fallbackLists.realMarkets,
+        otcMarkets: requestedType === 'REAL' ? [] : fallbackLists.otcMarkets,
+        realCount: requestedType === 'OTC' ? 0 : fallbackLists.realMarkets.length,
+        otcCount: requestedType === 'REAL' ? 0 : fallbackLists.otcMarkets.length,
+      });
+      return;
+    }
+
+    res.json({ ...upstreamData, liveCatalogue: true });
   });
 
   app.get('/api/pyquotex/candles', async (req: Request, res: Response) => {
