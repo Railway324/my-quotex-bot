@@ -15,7 +15,9 @@
     "EURAUD_otc",
     "EURUSD_otc",
     "GBPUSD_otc",
-    "BCHUSD_otc"
+    "LINUSD_otc",
+    "ETHUSD_otc",
+    "GBPCHF_otc"
   ],
   "focusedSymbol": "AUDJPY_otc",
   "sniperStatus": "IDLE",

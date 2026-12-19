@@ -27,6 +27,7 @@ import logging
 import os
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 from normalizer import (
     PERIOD_LABELS,
@@ -64,7 +65,12 @@ class PyQuotexConnector:
     def __init__(self) -> None:
         self._email = os.getenv("QUOTEX_EMAIL", "").strip()
         self._password = os.getenv("QUOTEX_PASSWORD", "").strip()
-        self._host = os.getenv("QUOTEX_HOST", "").strip() or None
+        raw_host = os.getenv("QUOTEX_HOST", "").strip()
+        if raw_host:
+            parsed_host = urlparse(raw_host if "://" in raw_host else f"https://{raw_host}")
+            self._host = parsed_host.hostname or raw_host.split("/")[0]
+        else:
+            self._host = None
         self._proxy = os.getenv("QUOTEX_PROXY", "").strip() or None
         self._ssid = os.getenv("QUOTEX_SSID", "").strip() or None
         self._user_agent = os.getenv(
@@ -116,7 +122,7 @@ class PyQuotexConnector:
             text = text.replace(self._proxy, "[redacted-proxy]")
         if self._ssid:
             text = text.replace(self._ssid, "[redacted-ssid]")
-        for sensitive in ("ssid", "cookie", "set-cookie", "authorization", "bearer ", "token="):
+        for sensitive in ("ssid=", "\"ssid\"", "cookie:", "set-cookie", "authorization:", "bearer ", "token="):
             if sensitive in text.lower():
                 return "Authentication or session error (details redacted for security)."
         if "HTTP 403" in text or "Cloudflare" in text:

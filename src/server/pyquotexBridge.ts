@@ -74,15 +74,18 @@ function parseLimit(raw: unknown): number {
 function scrubSensitive(text: string): string {
   const lower = text.toLowerCase();
   if (
-    lower.includes('ssid') ||
-    lower.includes('cookie') ||
-    lower.includes('authorization') ||
-    lower.includes('password') ||
-    lower.includes('bearer ')
+    lower.includes('ssid=') ||
+    lower.includes('"ssid"') ||
+    lower.includes('cookie:') ||
+    lower.includes('set-cookie') ||
+    lower.includes('authorization:') ||
+    lower.includes('password=') ||
+    lower.includes('bearer ') ||
+    lower.includes('token=')
   ) {
     return 'Upstream authentication or session error (details redacted).';
   }
-  return text.slice(0, 240);
+  return text.slice(0, 260);
 }
 
 export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): void {
