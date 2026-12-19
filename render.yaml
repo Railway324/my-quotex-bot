@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: pyquotex-chart-service
+    runtime: docker
+    rootDir: pyquotex_service
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: QUOTEX_EMAIL
+        sync: false
+      - key: QUOTEX_PASSWORD
+        sync: false
+      - key: QUOTEX_ACCOUNT_MODE
+        value: PRACTICE
+      - key: PYQUOTEX_API_TOKEN
+        generateValue: true
+      - key: PYQUOTEX_REQUIRE_AUTH
+        value: "true"
+      - key: PYQUOTEX_ALLOWED_ORIGINS
+        sync: false
+      - key: QUOTEX_USER_DATA_DIR
+        value: /app/session_data

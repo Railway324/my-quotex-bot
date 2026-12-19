@@ -1,0 +1,6 @@
+{
+  "name": "OTC AI AUTO SNIPER",
+  "description": "Multi-market Quotex QX OTC signal engine powered by OTCFeed OHLC data, 19 OTC price-action strategies, and self-learning Gemini AI analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
