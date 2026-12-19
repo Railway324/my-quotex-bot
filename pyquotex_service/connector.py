@@ -42,6 +42,15 @@ from validator import validate_dataset, validate_symbol_and_category
 logger = logging.getLogger("pyquotex_connector")
 
 try:
+    from curl_cffi.requests import Response as _CurlResponse  # type: ignore[import-not-found]
+    if not hasattr(_CurlResponse, "reason_phrase"):
+        _CurlResponse.reason_phrase = property(
+            lambda self: getattr(self, "reason", None) or f"HTTP {getattr(self, 'status_code', 'unknown')}"
+        )
+except Exception:
+    pass
+
+try:
     from pyquotex.stable_api import Quotex  # type: ignore[import-not-found]
     PYQUOTEX_INSTALLED = True
     PYQUOTEX_IMPORT_ERROR: Optional[str] = None
@@ -274,7 +283,7 @@ class PyQuotexConnector:
             return False
 
     async def _monitor_loop(self) -> None:
-        backoff_sec = 5.0
+        backoff_sec = 30.0
         while not self._shutdown_event.is_set():
             try:
                 await asyncio.sleep(backoff_sec)
@@ -284,14 +293,14 @@ class PyQuotexConnector:
                     self._status = "RECONNECTING"
                     self._reconnect_attempts += 1
                     ok, _ = await self.connect()
-                    backoff_sec = 10.0 if ok else min(backoff_sec * 1.5, 60.0)
+                    backoff_sec = 15.0 if ok else min(backoff_sec * 1.5, 180.0)
                 else:
-                    backoff_sec = 10.0
+                    backoff_sec = 15.0
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 self._last_error = self._safe_error_text(exc)
-                backoff_sec = min(backoff_sec * 1.5, 60.0)
+                backoff_sec = min(backoff_sec * 1.5, 180.0)
 
     def get_status(self) -> Dict[str, Any]:
         now_ms = int(time.time() * 1000)

@@ -5,7 +5,6 @@
     "AUDCHF_otc",
     "BTCUSD_otc",
     "DASUSD_otc",
-    "ETHUSD_otc",
     "ETCUSD_otc",
     "XAGUSD_otc",
     "TRUUSD_otc",
@@ -14,9 +13,9 @@
     "USDCAD_otc",
     "AUDJPY_otc",
     "EURAUD_otc",
-    "EURNZD_otc",
-    "GBPCHF_otc",
-    "EURUSD_otc"
+    "EURUSD_otc",
+    "GBPUSD_otc",
+    "BCHUSD_otc"
   ],
   "focusedSymbol": "AUDJPY_otc",
   "sniperStatus": "IDLE",
