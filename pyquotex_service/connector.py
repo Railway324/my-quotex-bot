@@ -66,6 +66,11 @@ class PyQuotexConnector:
         self._password = os.getenv("QUOTEX_PASSWORD", "").strip()
         self._host = os.getenv("QUOTEX_HOST", "").strip() or None
         self._proxy = os.getenv("QUOTEX_PROXY", "").strip() or None
+        self._ssid = os.getenv("QUOTEX_SSID", "").strip() or None
+        self._user_agent = os.getenv(
+            "QUOTEX_USER_AGENT",
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        ).strip()
         self._account_mode = (os.getenv("QUOTEX_ACCOUNT_MODE", "PRACTICE") or "PRACTICE").strip().upper()
         if self._account_mode != "PRACTICE":
             # Enforce demo verification safety until explicitly opted in externally
@@ -78,7 +83,7 @@ class PyQuotexConnector:
         self._state_lock = asyncio.Lock()
 
         self._status: str = "DISCONNECTED"
-        self._auth_state: str = "NOT_CONFIGURED" if not (self._email and self._password) else "IDLE"
+        self._auth_state: str = "NOT_CONFIGURED" if not (self._ssid or (self._email and self._password)) else "IDLE"
         self._last_error: Optional[str] = None
         self._last_connected_at_ms: Optional[int] = None
         self._last_update_at_ms: Optional[int] = None
@@ -98,7 +103,7 @@ class PyQuotexConnector:
 
     @property
     def credentials_configured(self) -> bool:
-        return bool(self._email and self._password)
+        return bool(self._ssid or (self._email and self._password))
 
     def _safe_error_text(self, message: Any) -> str:
         """Strip any accidental email/password/token echoes from library error messages."""
@@ -109,11 +114,16 @@ class PyQuotexConnector:
             text = text.replace(self._password, "[redacted-password]")
         if self._proxy:
             text = text.replace(self._proxy, "[redacted-proxy]")
+        if self._ssid:
+            text = text.replace(self._ssid, "[redacted-ssid]")
         for sensitive in ("ssid", "cookie", "set-cookie", "authorization", "bearer ", "token="):
             if sensitive in text.lower():
                 return "Authentication or session error (details redacted for security)."
-        if "HTTP 403" in text:
-            return f"{text[:140]} — Quotex/Cloudflare blocked this server IP. Try setting QUOTEX_HOST=qxbroker.com or QUOTEX_PROXY in Render Environment."
+        if "HTTP 403" in text or "Cloudflare" in text:
+            return (
+                "HTTP 403: Quotex/Cloudflare blocked this server's login page. "
+                "Set QUOTEX_SSID (preferred), QUOTEX_HOST=qxbroker.com, or QUOTEX_PROXY in Render Environment."
+            )
         return text[:240]
 
     async def _on_otp_callback(self) -> str:
@@ -194,6 +204,8 @@ class PyQuotexConnector:
                     on_otp_callback=self._on_otp_callback,
                 )
                 client.set_account_mode(self._account_mode)
+                if self._ssid:
+                    client.set_session(user_agent=self._user_agent, ssid=self._ssid)
                 connected, reason = await client.connect()
                 if not connected:
                     self._client = None
