@@ -648,15 +648,10 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     bgSnapshotInFlightRef.current = true;
     try {
       const updates: Record<string, MarketScanCandidate> = {};
-      let idx = 0;
-      const runWorker = async () => {
-        while (idx < targets.length) {
-          const cur = targets[idx++];
-          const res = await scanSingleMarket(cur);
-          if (res.cand) updates[cur] = res.cand;
-        }
-      };
-      await Promise.allSettled([runWorker(), runWorker()]);
+      for (const cur of targets) {
+        const res = await scanSingleMarket(cur);
+        if (res.cand) updates[cur] = res.cand;
+      }
       if (Object.keys(updates).length > 0) {
         setScanResults((prev) => {
           const next = { ...prev, ...updates };
@@ -672,7 +667,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   useEffect(() => {
     if (aiRunning || selectedSymbols.length === 0) return;
     void refreshLiveSnapshots();
-    const id = setInterval(() => void refreshLiveSnapshots(), 12_000);
+    const id = setInterval(() => void refreshLiveSnapshots(), 25_000);
     return () => clearInterval(id);
   }, [aiRunning, selectedSymbols.length, refreshLiveSnapshots]);
 
@@ -696,26 +691,26 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     const targets = selectedSymbols.slice(0, AUTO_RESELECT_MARKET_COUNT);
 
     const preloadBatch = async () => {
-      if (preloadInFlightRef.current || cancelled) return;
+      if (preloadInFlightRef.current || cancelled || aiRunningRef.current) return;
       const now = Date.now();
       const pendingTargets = targets.filter((sym) => {
         if (sym === focusedSymbolRef.current) return false;
         const cached = clientCandleCacheRef.current.get(`${sym}:${period}`);
-        return !cached || cached.candles.length < 120 || now - cached.fetchedAtMs > 18_000;
+        return !cached || cached.candles.length < 120 || now - cached.fetchedAtMs > 25_000;
       });
       if (pendingTargets.length === 0) return;
 
       preloadInFlightRef.current = true;
       try {
         for (const sym of pendingTargets) {
-          if (cancelled || sym === focusedSymbolRef.current) continue;
+          if (cancelled || aiRunningRef.current || sym === focusedSymbolRef.current) continue;
           const inferredType: PyQuotexMarketType = sym.endsWith('_otc') ? 'OTC' : 'REAL';
           const cacheKey = `${sym}:${period}`;
           const existing = clientCandleCacheRef.current.get(cacheKey);
           const needsDeep = !existing || existing.candles.length < 120;
           try {
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 8000);
+            const timer = setTimeout(() => controller.abort(), 9000);
             const res = await fetch(
               `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=240&fast=1${
                 needsDeep ? '&backfill=1' : ''
@@ -752,7 +747,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     };
 
     void preloadBatch();
-    const id = setInterval(() => void preloadBatch(), 14_000);
+    const id = setInterval(() => void preloadBatch(), 25_000);
     return () => {
       cancelled = true;
       clearInterval(id);
@@ -864,7 +859,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     }
 
     void loadFocusedCandles(Boolean(cached));
-    const pollMs = !cached || cached.candles.length < 120 ? 4_000 : 8_000;
+    const pollMs = !cached || cached.candles.length < 120 ? 6_000 : 10_000;
     const id = setInterval(() => void loadFocusedCandles(true), pollMs);
     return () => clearInterval(id);
   }, [focusedSymbol, period, loadFocusedCandles]);
@@ -1257,7 +1252,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     }
 
     const token = ++aiRunTokenRef.current;
-    const MAX_PARALLEL_SCANS = 2;
+    const MAX_PARALLEL_SCANS = 1;
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     let lastBatchReady = 0;
     let lastBatchError: string | null = null;

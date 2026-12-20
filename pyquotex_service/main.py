@@ -137,6 +137,7 @@ async def get_candles_history(
     market_type: str = Query(..., alias="marketType"),
     period: int = Query(default=60),
     limit: int = Query(default=240, ge=1, le=1000),
+    before: Optional[int] = Query(default=None, ge=1),
 ):
     err = validate_symbol_and_category(symbol, market_type)
     if err:
@@ -146,6 +147,7 @@ async def get_candles_history(
         market_type=market_type,
         period=period,
         limit=limit,
+        before=before,
     )
 
 

@@ -183,6 +183,48 @@ class PyQuotexServiceTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_progressive_backfill_accumulates_from_cache_and_before_cursor(self):
+        async def run():
+            now_sec = int(time.time())
+            client = _MockQuotexClient(now_sec, fail_history=True)
+            connector = PyQuotexConnector()
+            connector._client = client
+            connector._status = "CONNECTED"
+            connector._auth_state = "AUTHENTICATED"
+
+            # First fast fetch simulates a thin pair returning only ~26-39 bars
+            first = await connector.get_candles(symbol="AXSUSD_otc", market_type="OTC", period=60, limit=120)
+            self.assertTrue(first["ok"])
+            first_count = first["candleCount"]
+            first_earliest = first["candles"][0]["time"]
+            self.assertGreater(first_count, 0)
+
+            # Second history call without explicit cursor must step strictly earlier than cached earliest
+            second = await connector.get_candles_history(symbol="AXSUSD_otc", market_type="OTC", period=60, limit=120)
+            self.assertTrue(second["ok"])
+            self.assertGreater(second["candleCount"], first_count)
+            self.assertLess(second["candles"][0]["time"], first_earliest)
+
+            # Explicit `before` cursor must fetch strictly older bars and merge without duplicates
+            prev_count = second["candleCount"]
+            prev_earliest = second["candles"][0]["time"]
+            third = await connector.get_candles_history(
+                symbol="AXSUSD_otc",
+                market_type="OTC",
+                period=60,
+                limit=240,
+                before=prev_earliest - 1,
+            )
+            self.assertTrue(third["ok"])
+            self.assertGreater(third["candleCount"], prev_count)
+            self.assertLess(third["candles"][0]["time"], prev_earliest)
+
+            times = [c["time"] for c in third["candles"]]
+            self.assertEqual(len(times), len(set(times)))
+            self.assertEqual(times, sorted(times))
+
+        asyncio.run(run())
+
     def test_real_vs_otc_category_isolation_remains_strict(self):
         async def run():
             now_sec = int(time.time())

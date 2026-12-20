@@ -577,6 +577,7 @@ class PyQuotexConnector:
         period: int = 60,
         limit: int = 120,
         deep_history: bool = False,
+        before: Optional[int] = None,
     ) -> Dict[str, Any]:
         err = validate_symbol_and_category(symbol, market_type)
         if err:
@@ -616,67 +617,80 @@ class PyQuotexConnector:
             }
 
         bounded_limit = max(1, min(limit, 1000))
-        cached_existing = self._candle_cache.get((symbol, period), [])
         collected: List[Dict[str, Any]] = []
+        working: List[Dict[str, Any]] = []
+        merged_session: List[Dict[str, Any]] = []
         now_sec = int(time.time())
         recv_ms = int(time.time() * 1000)
+        initial_count = 0
 
         async with self._candle_lock:
+            cached_existing = self._candle_cache.get((symbol, period), [])
             now_sec = int(time.time())
             recv_ms = int(time.time() * 1000)
-            primary_count = min(bounded_limit, 120) if not deep_history else min(bounded_limit, 240)
-            raw_candles: Any = []
-            try:
-                raw_candles = await asyncio.wait_for(
-                    self._client.get_candles(symbol, now_sec, primary_count * period, period),
-                    timeout=5.0,
-                )
-            except Exception as exc:
-                self._last_error = self._safe_error_text(exc)
-                raw_candles = []
-
-            collected = normalize_candle_collection(
-                raw_candles,
-                period=period,
-                received_at_ms=recv_ms,
-                server_now_sec=now_sec,
-            )
-            collected = self._merge_normalized_candles(collected, limit=self._MAX_CACHED_CANDLES)
-            initial_count = len(collected)
-
-            # Merge any live forming tick/bar currently buffered in PyQuotex's realtime stream
-            stream_key = (symbol, period)
-            if stream_key in self._active_streams and hasattr(self._client, "get_realtime_candles"):
+            # When cache is already warm on a normal poll, fetch a fast tip slice instead of huge offset
+            if before is None:
+                if not deep_history and len(cached_existing) >= 40:
+                    primary_count = min(bounded_limit, 20)
+                else:
+                    primary_count = min(bounded_limit, 120) if not deep_history else min(bounded_limit, 240)
+                raw_candles: Any = []
                 try:
-                    raw_rt = await asyncio.wait_for(self._client.get_realtime_candles(symbol), timeout=1.5)
-                    rt_norm = normalize_candle_collection(
-                        raw_rt,
-                        period=period,
-                        received_at_ms=recv_ms,
-                        server_now_sec=now_sec,
+                    raw_candles = await asyncio.wait_for(
+                        self._client.get_candles(symbol, now_sec, primary_count * period, period),
+                        timeout=4.5,
                     )
-                    if rt_norm:
-                        collected = self._merge_normalized_candles(
-                            collected,
-                            rt_norm,
-                            limit=self._MAX_CACHED_CANDLES,
-                        )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._last_error = self._safe_error_text(exc)
+                    raw_candles = []
 
-            # Deep history retrieval when PyQuotex's primary call only returns 11-15 recent bars
-            target_bars = bounded_limit if deep_history else min(bounded_limit, 120)
-            cached_plus_fresh_count = len(
-                self._merge_normalized_candles(cached_existing, collected, limit=self._MAX_CACHED_CANDLES)
+                collected = normalize_candle_collection(
+                    raw_candles,
+                    period=period,
+                    received_at_ms=recv_ms,
+                    server_now_sec=now_sec,
+                )
+                collected = self._merge_normalized_candles(collected, limit=self._MAX_CACHED_CANDLES)
+                initial_count = len(collected)
+
+                # Merge any live forming tick/bar currently buffered in PyQuotex's realtime stream
+                stream_key = (symbol, period)
+                if stream_key in self._active_streams and hasattr(self._client, "get_realtime_candles"):
+                    try:
+                        raw_rt = await asyncio.wait_for(self._client.get_realtime_candles(symbol), timeout=1.2)
+                        rt_norm = normalize_candle_collection(
+                            raw_rt,
+                            period=period,
+                            received_at_ms=recv_ms,
+                            server_now_sec=now_sec,
+                        )
+                        if rt_norm:
+                            collected = self._merge_normalized_candles(
+                                collected,
+                                rt_norm,
+                                limit=self._MAX_CACHED_CANDLES,
+                            )
+                    except Exception:
+                        pass
+            else:
+                primary_count = min(bounded_limit, 120)
+
+            # CRITICAL: Always start backward cursor from the EARLIEST cached+fresh bar so repeated calls
+            # strictly walk deeper into real history instead of re-fetching the exact same 11-25 bars!
+            working = self._merge_normalized_candles(
+                cached_existing,
+                collected,
+                limit=self._MAX_CACHED_CANDLES,
             )
-            needs_backfill = len(collected) < target_bars and (deep_history or cached_plus_fresh_count < target_bars)
+            target_bars = bounded_limit if deep_history else min(bounded_limit, 120)
+            needs_backfill = len(working) < target_bars or (before is not None)
 
             if needs_backfill:
                 loop_start = time.monotonic()
-                max_budget_sec = 8.0 if deep_history else 3.5
+                max_budget_sec = 9.0 if deep_history else 2.5
 
-                # 1. Try library's get_historical_candles when available and within timeout budget
-                if deep_history and hasattr(self._client, "get_historical_candles"):
+                # 1. Try library's get_historical_candles when available and caller didn't ask for an explicit cursor
+                if deep_history and before is None and len(working) < target_bars and hasattr(self._client, "get_historical_candles"):
                     try:
                         hist_seconds = min(bounded_limit, 360) * period
                         raw_hist = await asyncio.wait_for(
@@ -690,32 +704,36 @@ class PyQuotexConnector:
                             server_now_sec=now_sec,
                         )
                         if hist_norm:
-                            collected = self._merge_normalized_candles(
+                            working = self._merge_normalized_candles(
                                 hist_norm,
-                                collected,
+                                working,
                                 limit=self._MAX_CACHED_CANDLES,
                             )
                     except Exception:
                         pass
 
-                # 2. Bounded backward cursor stepping with wider chunk span (up to 120 bars) for faster deep history
-                max_chunks = 6 if deep_history else 3
-                earliest_ts: Optional[int] = int(collected[0]["time"]) if collected else None
-                cursor_end = (earliest_ts - 1) if earliest_ts is not None else (now_sec - primary_count * period)
+                # 2. Bounded backward cursor stepping strictly older than earliest known timestamp
+                max_chunks = 6 if deep_history else 2
+                earliest_ts: Optional[int] = int(working[0]["time"]) if working else None
+                if before is not None and (earliest_ts is None or before < earliest_ts):
+                    cursor_end = int(before)
+                    earliest_ts = int(before) + 1
+                else:
+                    cursor_end = (earliest_ts - 1) if earliest_ts is not None else (now_sec - primary_count * period)
 
                 for _ in range(max_chunks):
-                    if len(collected) >= target_bars:
+                    if len(working) >= target_bars and before is None:
                         break
                     if (time.monotonic() - loop_start) >= max_budget_sec:
                         break
 
-                    remaining_needed = max(20, target_bars - len(collected))
+                    remaining_needed = max(20, target_bars - len(working))
                     chunk_bars = min(120, remaining_needed)
                     chunk_span_sec = chunk_bars * period
                     try:
                         extra_raw = await asyncio.wait_for(
                             self._client.get_candles(symbol, cursor_end, chunk_span_sec, period),
-                            timeout=2.8,
+                            timeout=3.2,
                         )
                     except Exception:
                         break
@@ -736,17 +754,19 @@ class PyQuotexConnector:
                     if earliest_ts is not None and chunk_earliest >= earliest_ts:
                         break
 
-                    collected = self._merge_normalized_candles(
+                    working = self._merge_normalized_candles(
                         extra_norm,
-                        collected,
+                        working,
                         limit=self._MAX_CACHED_CANDLES,
                     )
-                    earliest_ts = int(collected[0]["time"]) if collected else chunk_earliest
+                    earliest_ts = int(working[0]["time"]) if working else chunk_earliest
                     cursor_end = earliest_ts - 1
 
-            await self._ensure_stream(symbol, period)
+            merged_session = self._store_candle_cache(symbol, period, working) if working else cached_existing
 
-        merged_session = self._store_candle_cache(symbol, period, collected) if collected else cached_existing
+        # Keep stream subscription outside _candle_lock so it never blocks candle reads
+        await self._ensure_stream(symbol, period)
+
         candles = merged_session[-bounded_limit:] if merged_session else []
 
         # Track per-timeframe availability truthfully
@@ -827,6 +847,7 @@ class PyQuotexConnector:
         market_type: str,
         period: int = 60,
         limit: int = 240,
+        before: Optional[int] = None,
     ) -> Dict[str, Any]:
         try:
             return await self._fetch_candles_internal(
@@ -835,6 +856,7 @@ class PyQuotexConnector:
                 period=period,
                 limit=limit,
                 deep_history=True,
+                before=before,
             )
         except Exception as exc:
             err_text = self._safe_error_text(exc)
