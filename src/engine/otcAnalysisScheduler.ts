@@ -2,8 +2,6 @@ import type { PyQuotexMarketItem, PyQuotexNormalizedCandle } from './pyquotex';
 import type { SavedOtcSignal, SignalFrequencyMode } from '../services/firebaseClient';
 
 export const TEN_MIN_WINDOW_MS = 10 * 60 * 1000;
-export const FUNNEL_PHASE1_END_MS = 3 * 60 * 1000; // First 3 min: Scan all selected markets
-export const FUNNEL_PHASE2_END_MS = 7 * 60 * 1000; // Next 4 min (3->7): Eliminate weak/volatile 1-by-1 down to 1 best
 export const GUARANTEE_TRIGGER_MS = 9 * 60 * 1000; // Final minute of 10m cycle
 export const EARLY_HIGH_ACCURACY_MIN_SCORE = 74;
 export const MIN_PAYOUT_THRESHOLD = 77;
@@ -198,7 +196,7 @@ export function computeCandidateAccuracy(c: MarketScanCandidate): RankedOtcCandi
   if (c.blueprintOverextended) score -= 9;
   if (c.blueprintVolState === 'EXTREME') score -= 14;
 
-  // Stability score for 10m funnel market selection (prefers clean structure, non-trap, good payout, AI-proven)
+  // Stability score for ranking clean markets (prefers clean structure, non-trap, good payout, AI-proven)
   let stabilityScore = 50;
   if (c.volatilityRegime === 'HEALTHY') stabilityScore += 18;
   else if (c.volatilityRegime === 'HIGH') stabilityScore -= 24;
@@ -247,134 +245,6 @@ export function rankOtcCandidates(candidates: MarketScanCandidate[]): RankedOtcC
   return scored.map((item, idx) => ({ ...item, rank: idx + 1 }));
 }
 
-export interface TenMinFunnelStatus {
-  phase: 'PHASE_1_SCAN_ALL' | 'PHASE_2_ELIMINATE' | 'PHASE_3_SINGLE_BEST';
-  cycleElapsedMs: number;
-  cycleRemainingMs: number;
-  survivingSymbols: string[];
-  eliminated: Array<{ symbol: string; marketName: string; reason: string }>;
-  championSymbol: string | null;
-  championName: string | null;
-  targetActiveCount: number;
-}
-
-/**
- * 10-Minute Progressive Funnel Process:
- * - Minutes 0:00 -> 3:00 (Phase 1): Monitor ALL selected markets equally to baseline stability & strategy fit.
- * - Minutes 3:00 -> 7:00 (Phase 2): Progressively eliminate volatile/choppy/trap/low-fit markets 1-by-1.
- * - Minutes 7:00 -> 10:00 (Phase 3): Keep strictly the #1 best surviving market and trade only that pair!
- */
-export function evaluateTenMinFunnel(input: {
-  elapsedInCycleMs: number;
-  selectedSymbols: string[];
-  rankedCandidates: RankedOtcCandidate[];
-  previouslyEliminated: string[];
-}): TenMinFunnelStatus {
-  const { elapsedInCycleMs, selectedSymbols, rankedCandidates, previouslyEliminated } = input;
-  const boundedElapsed = Math.max(0, elapsedInCycleMs % TEN_MIN_WINDOW_MS);
-  const cycleRemainingMs = Math.max(0, TEN_MIN_WINDOW_MS - boundedElapsed);
-  const totalSelected = selectedSymbols.length;
-
-  const bySym = new Map(rankedCandidates.map((c) => [c.symbol, c]));
-
-  if (totalSelected <= 1 || boundedElapsed < FUNNEL_PHASE1_END_MS) {
-    return {
-      phase: totalSelected === 1 && boundedElapsed >= FUNNEL_PHASE2_END_MS
-        ? 'PHASE_3_SINGLE_BEST'
-        : 'PHASE_1_SCAN_ALL',
-      cycleElapsedMs: boundedElapsed,
-      cycleRemainingMs,
-      survivingSymbols: [...selectedSymbols],
-      eliminated: [],
-      championSymbol:
-        boundedElapsed >= FUNNEL_PHASE2_END_MS ? (selectedSymbols[0] ?? null) : null,
-      championName:
-        boundedElapsed >= FUNNEL_PHASE2_END_MS
-          ? (bySym.get(selectedSymbols[0] ?? '')?.marketName ?? selectedSymbols[0] ?? null)
-          : null,
-      targetActiveCount: totalSelected,
-    };
-  }
-
-  // Sort active selected markets from strongest to weakest stability/accuracy
-  const orderedAll = [...selectedSymbols].sort((a, b) => {
-    const ca = bySym.get(a);
-    const cb = bySym.get(b);
-    const sa = ca ? ca.stabilityScore * 0.6 + ca.accuracyScore * 0.4 : -10;
-    const sb = cb ? cb.stabilityScore * 0.6 + cb.accuracyScore * 0.4 : -10;
-    return sb - sa;
-  });
-
-  if (boundedElapsed >= FUNNEL_PHASE2_END_MS) {
-    const champion = orderedAll[0] ?? null;
-    const elimSet = orderedAll.slice(1);
-    return {
-      phase: 'PHASE_3_SINGLE_BEST',
-      cycleElapsedMs: boundedElapsed,
-      cycleRemainingMs,
-      survivingSymbols: champion ? [champion] : [],
-      eliminated: elimSet.map((sym) => {
-        const c = bySym.get(sym);
-        return {
-          symbol: sym,
-          marketName: c?.marketName ?? sym,
-          reason: c?.blockedByTrap
-            ? c.trapWarnings?.[0] ?? 'Trap/Volatility filtered'
-            : c?.volatilityRegime === 'HIGH'
-            ? 'High volatility noise'
-            : c?.knowledgeAvoidReason ?? 'Lower strategy alignment than #1 survivor',
-        };
-      }),
-      championSymbol: champion,
-      championName: champion ? (bySym.get(champion)?.marketName ?? champion) : null,
-      targetActiveCount: champion ? 1 : 0,
-    };
-  }
-
-  // Phase 2 (3:00 -> 7:00): Progressively drop weak/volatile markets one-by-one from N down to 1
-  const phase2Duration = FUNNEL_PHASE2_END_MS - FUNNEL_PHASE1_END_MS; // 4 minutes
-  const progress = Math.max(0, Math.min(1, (boundedElapsed - FUNNEL_PHASE1_END_MS) / phase2Duration));
-  const desiredCount = Math.max(1, totalSelected - Math.floor(progress * (totalSelected - 1)));
-
-  // Keep previously eliminated markets dropped if already eliminated (stable progressive pruning)
-  const elimPoolSet = new Set(previouslyEliminated.filter((s) => selectedSymbols.includes(s)));
-  const remainingPool = orderedAll.filter((s) => !elimPoolSet.has(s));
-
-  while (remainingPool.length > desiredCount) {
-    const droppedSym = remainingPool.pop()!;
-    elimPoolSet.add(droppedSym);
-  }
-
-  // In case selected pool grew or count < desiredCount
-  const survivingSymbols = orderedAll.filter((s) => !elimPoolSet.has(s));
-  const eliminated = [...elimPoolSet].map((sym) => {
-    const c = bySym.get(sym);
-    return {
-      symbol: sym,
-      marketName: c?.marketName ?? sym,
-      reason: c?.blockedByTrap
-        ? c.trapWarnings?.[0] ?? 'OTC trap filtered'
-        : c?.volatilityRegime === 'HIGH'
-        ? 'Volatile / unstable bars'
-        : c?.knowledgeAvoidReason ?? 'Outranked in 4m filter',
-    };
-  });
-
-  return {
-    phase: 'PHASE_2_ELIMINATE',
-    cycleElapsedMs: boundedElapsed,
-    cycleRemainingMs,
-    survivingSymbols,
-    eliminated,
-    championSymbol: survivingSymbols.length === 1 ? survivingSymbols[0] : null,
-    championName:
-      survivingSymbols.length === 1
-        ? (bySym.get(survivingSymbols[0])?.marketName ?? survivingSymbols[0])
-        : null,
-    targetActiveCount: survivingSymbols.length,
-  };
-}
-
 export function formatCountdown(ms: number): string {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
   const m = Math.floor(totalSec / 60);
@@ -420,8 +290,6 @@ export function createOtcSignalRecord(
       candidate.knowledgePlan ??
       (mode === 'EVERY_1M'
         ? `Every 1-min top AI setup · ${candidate.trendLabel}`
-        : mode === 'FUNNEL_10M'
-        ? `10m Funnel #1 Best Market · ${candidate.trendLabel}`
         : `Auto AI setup · ${candidate.trendLabel}`),
     confirmations: candidate.confirmations.slice(0, 5),
     setupType: candidate.setupType,
@@ -835,7 +703,6 @@ export interface WallClockSchedulerInput {
   nowMs: number;
   selectedSymbols: string[];
   candidates: MarketScanCandidate[];
-  previouslyEliminated?: string[];
   signalsInCurrentBlock: number;
   hasActivePendingSignal: boolean;
   resultCooldownActive?: boolean;
@@ -848,8 +715,7 @@ export interface WallClockSchedulerInput {
 
 export interface WallClockSchedulerDecision {
   window: WallClockTenMinWindow;
-  funnel: TenMinFunnelStatus | null;
-  action: 'WAIT' | 'PUBLISH_FUNNEL_10M' | 'PUBLISH_EVERY_1M' | 'PUBLISH_AUTO_AI';
+  action: 'WAIT' | 'PUBLISH_EVERY_1M' | 'PUBLISH_AUTO_AI';
   candidate: RankedOtcCandidate | null;
   entryTimeSec: number;
   ranked: RankedOtcCandidate[];
@@ -881,9 +747,8 @@ export function isSignalCyclePaused(
 }
 
 /**
- * Clean 3-Mode Scheduler (strictly separated, never mixed):
+ * Clean 2-Mode Scheduler (strictly separated, never mixed):
  * - Global lock: pauses ALL scanning & signal issuance while an active/MTG signal is PENDING.
- * - '10m_funnel': 0–3m All selected -> 3–7m Progressive eliminate -> 7–10m #1 survivor market signals only.
  * - '1m': Guarantees 1 top-ranked clean signal every minute at 5s pre-entry (:53..:58) once previous settles.
  * - 'auto_ai': Continuously runs AI pattern + MTF + Knowledge analysis & fires whenever a qualifying setup clears.
  */
@@ -896,21 +761,10 @@ export function evaluateWallClockScheduler(
   const mode = input.signalMode;
   const minAutoScore = input.minAutoScore ?? EARLY_HIGH_ACCURACY_MIN_SCORE;
 
-  const funnel =
-    mode === '10m_funnel'
-      ? evaluateTenMinFunnel({
-          elapsedInCycleMs: window.elapsedMs,
-          selectedSymbols: input.selectedSymbols,
-          rankedCandidates: ranked,
-          previouslyEliminated: input.previouslyEliminated ?? [],
-        })
-      : null;
-
   // STRICT GLOBAL PAUSE: Never analyze/emit new signals while an active signal or MTG step is pending
   if (input.hasActivePendingSignal) {
     return {
       window,
-      funnel,
       action: 'WAIT',
       candidate: null,
       entryTimeSec,
@@ -922,7 +776,6 @@ export function evaluateWallClockScheduler(
   if (input.resultCooldownActive) {
     return {
       window,
-      funnel,
       action: 'WAIT',
       candidate: null,
       entryTimeSec,
@@ -934,7 +787,6 @@ export function evaluateWallClockScheduler(
   if (input.hasSignalForTargetMinute) {
     return {
       window,
-      funnel,
       action: 'WAIT',
       candidate: null,
       entryTimeSec,
@@ -943,111 +795,11 @@ export function evaluateWallClockScheduler(
     };
   }
 
-  // MODE 1: 10-MINUTE PROGRESSIVE FUNNEL (0-3m ALL -> 3-7m FILTER -> 7-10m #1 SURVIVOR)
-  if (mode === '10m_funnel' && funnel) {
-    if (funnel.phase === 'PHASE_1_SCAN_ALL') {
-      return {
-        window,
-        funnel,
-        action: 'WAIT',
-        candidate: null,
-        entryTimeSec,
-        ranked,
-        reason: `Funnel Phase 1 (0–3m): Analyzing all ${input.selectedSymbols.length} markets (${formatCountdown(
-          FUNNEL_PHASE1_END_MS - funnel.cycleElapsedMs
-        )} to filter)`,
-      };
-    }
-
-    if (funnel.phase === 'PHASE_2_ELIMINATE') {
-      return {
-        window,
-        funnel,
-        action: 'WAIT',
-        candidate: null,
-        entryTimeSec,
-        ranked,
-        reason: `Funnel Phase 2 (3–7m): Filtering weak/volatile markets · ${funnel.survivingSymbols.length}/${input.selectedSymbols.length} active`,
-      };
-    }
-
-    // Phase 3 (7:00 -> 10:00): Exclusively trade #1 surviving best market!
-    const champion = funnel.championSymbol;
-    if (!window.isFiveSecPreEntry) {
-      return {
-        window,
-        funnel,
-        action: 'WAIT',
-        candidate: null,
-        entryTimeSec,
-        ranked,
-        reason: `Funnel Phase 3 (7–10m): Focused on #1 ${funnel.championName ?? ''} · 5s pre-entry in ${
-          window.secondsUntilNextPreEntry
-        }s`,
-      };
-    }
-
-    const championCand = champion
-      ? ranked.find(
-          (r) => r.symbol === champion && !input.existingSignalKeys.has(`${r.symbol}:${entryTimeSec}`)
-        ) ?? null
-      : ranked.find((r) => !input.existingSignalKeys.has(`${r.symbol}:${entryTimeSec}`)) ?? null;
-
-    if (!championCand) {
-      return {
-        window,
-        funnel,
-        action: 'WAIT',
-        candidate: null,
-        entryTimeSec,
-        ranked,
-        reason: 'Funnel Phase 3 waiting for live bars on surviving #1 market...',
-      };
-    }
-
-    // Fire when champion isn't blocked by strict hammer/doji/blueprint hard veto, OR on final guarantee minute
-    const championHasHardVeto = (championCand.blueprintHardVetoes?.length ?? 0) > 0;
-    const isQualityReady =
-      (!championCand.blockedByTrap &&
-        !championCand.knowledgeAvoid &&
-        !championHasHardVeto &&
-        championCand.direction !== 'WAIT' &&
-        (championCand.sequenceMatched ||
-          championCand.validForSignal ||
-          championCand.accuracyScore >= 70)) ||
-      (window.inGuaranteeMinute && !championCand.blockedByTrap && championCand.blueprintVolState !== 'EXTREME');
-
-    if (isQualityReady) {
-      return {
-        window,
-        funnel,
-        action: 'PUBLISH_FUNNEL_10M',
-        candidate: championCand,
-        entryTimeSec,
-        ranked,
-        reason: `10m Funnel #1 Best Market signal: ${championCand.marketName} (${Math.round(
-          championCand.accuracyScore
-        )}%)`,
-      };
-    }
-
-    return {
-      window,
-      funnel,
-      action: 'WAIT',
-      candidate: null,
-      entryTimeSec,
-      ranked,
-      reason: `Funnel Phase 3 avoiding trap on ${championCand.marketName} — waiting for clean bar`,
-    };
-  }
-
-  // MODE 2: EVERY 1-MINUTE MODE
+  // MODE 1: EVERY 1-MINUTE MODE
   if (mode === '1m') {
     if (!window.isFiveSecPreEntry) {
       return {
         window,
-        funnel: null,
         action: 'WAIT',
         candidate: null,
         entryTimeSec,
@@ -1072,7 +824,6 @@ export function evaluateWallClockScheduler(
     if (best) {
       return {
         window,
-        funnel: null,
         action: 'PUBLISH_EVERY_1M',
         candidate: best,
         entryTimeSec,
@@ -1082,7 +833,6 @@ export function evaluateWallClockScheduler(
     }
     return {
       window,
-      funnel: null,
       action: 'WAIT',
       candidate: null,
       entryTimeSec,
@@ -1091,11 +841,10 @@ export function evaluateWallClockScheduler(
     };
   }
 
-  // MODE 3: CONTINUOUS AUTO AI ANALYSIS MODE
+  // MODE 2: CONTINUOUS AUTO AI ANALYSIS MODE
   if (!window.isFiveSecPreEntry) {
     return {
       window,
-      funnel: null,
       action: 'WAIT',
       candidate: null,
       entryTimeSec,
@@ -1119,7 +868,6 @@ export function evaluateWallClockScheduler(
   if (autoBest) {
     return {
       window,
-      funnel: null,
       action: 'PUBLISH_AUTO_AI',
       candidate: autoBest,
       entryTimeSec,
@@ -1130,7 +878,6 @@ export function evaluateWallClockScheduler(
 
   return {
     window,
-    funnel: null,
     action: 'WAIT',
     candidate: null,
     entryTimeSec,

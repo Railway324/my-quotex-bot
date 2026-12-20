@@ -19,7 +19,6 @@ import {
   formatUtc6,
 } from '../../engine/pyquotex';
 import {
-  formatCountdown,
   formatElapsedTimer,
   formatSymbolPrice,
 } from '../../engine/otcAnalysisScheduler';
@@ -56,7 +55,6 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
     mtgEnabled,
     onToggleMtg,
     scanNote,
-    funnelStatus,
     aiKnowledge,
     aiKnowledgeSync,
     onSyncAiKnowledge,
@@ -495,32 +493,10 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
         </section>
       ) : null}
 
-      {/* 3-Mode Signal Engine Controls (10m Funnel | Every 1m | Auto AI | 1-Step MTG) */}
+      {/* 2-Mode Signal Engine Controls (Every 1m | Auto AI | 1-Step MTG) */}
       <section className="rounded-2xl border border-slate-800/90 bg-[#0B1220] p-4 space-y-3.5">
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-          {/* Option 1: 10m Funnel */}
-          <button
-            type="button"
-            data-testid="mode-10m-btn"
-            onClick={() => onChangeSignalMode('10m_funnel')}
-            className={`rounded-xl border px-3.5 py-2.5 text-left transition cursor-pointer ${
-              signalMode === '10m_funnel'
-                ? 'border-[#22D3EE] bg-cyan-500/15 text-white'
-                : 'border-slate-800 bg-[#050912] text-slate-400 hover:border-slate-600'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-extrabold">{copy.mode10mFunnel}</span>
-              <span
-                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                  signalMode === '10m_funnel' ? 'bg-[#22D3EE]' : 'bg-slate-700'
-                }`}
-              />
-            </div>
-            <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{copy.mode10mFunnelDesc}</div>
-          </button>
-
-          {/* Option 2: Every 1 Min */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          {/* Option 1: Every 1 Min */}
           <button
             type="button"
             data-testid="mode-1m-btn"
@@ -591,32 +567,6 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
           </button>
         </div>
 
-        {/* 10m Funnel Live Elimination Tracker */}
-        {signalMode === '10m_funnel' && aiRunning && funnelStatus && (
-          <div
-            data-testid="ten-min-funnel-banner"
-            className="rounded-xl border border-cyan-500/35 bg-[#07101D] px-3.5 py-2.5 space-y-2 text-xs"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-bold text-[#22D3EE]">
-                {funnelStatus.phase === 'PHASE_1_SCAN_ALL'
-                  ? 'Phase 1 (0–3m): Monitoring All Markets'
-                  : funnelStatus.phase === 'PHASE_2_ELIMINATE'
-                  ? 'Phase 2 (3–7m): Pruning Volatile & Weak Pairs'
-                  : 'Phase 3 (7–10m): #1 Best Market Sniper'}
-              </span>
-              <span className="font-mono text-[11px] text-slate-300 tabular-nums">
-                Active {funnelStatus.survivingSymbols.length} · Eliminated {funnelStatus.eliminated.length}
-              </span>
-            </div>
-            {funnelStatus.championSymbol && (
-              <div className="text-[11px] text-emerald-300 font-mono truncate">
-                Top Pair: {marketBySymbol.get(funnelStatus.championSymbol)?.name ?? funnelStatus.championSymbol}
-              </div>
-            )}
-          </div>
-        )}
-
         {/* Status Progress Bar */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2 text-xs font-mono h-5">
@@ -634,14 +584,10 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
                   ? `${copy.analysisPausedBadge} · 00:00`
                   : signalMode === '1m'
                   ? `1m · ${formatElapsedTimer(clockWindow?.elapsedMs ?? 0)} · ${blockSignalCount} sent`
-                  : signalMode === 'auto_ai'
-                  ? `Auto AI · ${formatElapsedTimer(clockWindow?.elapsedMs ?? 0)} · ${blockSignalCount} sent`
-                  : `${formatElapsedTimer(clockWindow?.elapsedMs ?? 0)} / ${formatCountdown(remainingMs)} · ${blockLabel}`
+                  : `Auto AI · ${formatElapsedTimer(clockWindow?.elapsedMs ?? 0)} · ${blockSignalCount} sent`
                 : signalMode === '1m'
                 ? '1m · 00:00'
-                : signalMode === 'auto_ai'
-                ? 'Auto AI · 00:00'
-                : '00:00 / 10:00'}
+                : 'Auto AI · 00:00'}
             </span>
           </div>
           <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
@@ -727,25 +673,13 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
               {selectedSymbols.map((sym) => {
                 const mName = marketBySymbol.get(sym)?.name ?? sym;
-                const isEliminated =
-                  aiRunning &&
-                  signalMode === '10m_funnel' &&
-                  Boolean(funnelStatus?.eliminated.some((e) => e.symbol === sym));
-                const isChampion =
-                  aiRunning &&
-                  signalMode === '10m_funnel' &&
-                  funnelStatus?.championSymbol === sym;
                 return (
                   <button
                     key={sym}
                     type="button"
                     onClick={() => onSelectPairForChart(sym, false)}
                     className={`h-9 px-3 rounded-xl border flex items-center gap-2 text-left transition cursor-pointer min-w-0 ${
-                      isEliminated
-                        ? 'border-slate-900 bg-[#04070E] opacity-45'
-                        : isChampion
-                        ? 'border-[#F5B82E] bg-amber-500/15'
-                        : focusedSymbol === sym
+                      focusedSymbol === sym
                         ? 'border-[#16C784]/60 bg-emerald-500/10'
                         : aiRunning
                         ? 'border-[#22D3EE]/45 bg-cyan-500/10'
@@ -753,15 +687,13 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
                     }`}
                   >
                     <span className="shrink-0 flex items-center justify-center w-4 h-4">
-                      {aiRunning && !isAnalysisPaused && !isEliminated ? (
+                      {aiRunning && !isAnalysisPaused ? (
                         <ColorSpinner size="sm" />
                       ) : (
                         <span
                           className={`w-2 h-2 rounded-full ${
                             activePendingSignal?.symbol === sym
                               ? 'bg-[#F5B82E]'
-                              : isEliminated
-                              ? 'bg-slate-700'
                               : isAnalysisPaused
                               ? 'bg-slate-500'
                               : 'bg-slate-600'

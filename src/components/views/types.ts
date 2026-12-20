@@ -14,7 +14,6 @@ import type { MarketStructureAnalysis } from '../../engine/pyquotexStructure';
 import type {
   AccountPerformanceSummary,
   MarketScanCandidate,
-  TenMinFunnelStatus,
   WallClockTenMinWindow,
 } from '../../engine/otcAnalysisScheduler';
 import type {
@@ -72,7 +71,6 @@ export interface SharedViewContext {
   scanResults: Record<string, MarketScanCandidate>;
   scanNote: string;
   clockWindow: WallClockTenMinWindow | null;
-  funnelStatus: TenMinFunnelStatus | null;
   aiKnowledge: PersistentAiKnowledgeState;
   aiKnowledgeSync: AiKnowledgeSyncStatus | null;
   onSyncAiKnowledge: () => Promise<void>;

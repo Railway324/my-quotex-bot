@@ -20,8 +20,6 @@ import {
   computeWallClockTenMinWindow,
   evaluateWallClockScheduler,
   formatElapsedTimer,
-  FUNNEL_PHASE2_END_MS,
-  GUARANTEE_TRIGGER_MS,
   pickTopEligibleMarkets,
   TEN_MIN_WINDOW_MS,
   type MarketScanCandidate,
@@ -337,35 +335,6 @@ test('3 signal modes honor blueprint hard vetoes safely while preserving schedul
   });
   assert.equal(oneMinDecision.action, 'PUBLISH_EVERY_1M');
   assert.equal(oneMinDecision.candidate?.symbol, 'GBPUSD_otc');
-
-  // 3) 10m_funnel Phase 3 avoids EXTREME volatility even inside the final guarantee minute
-  const guaranteePreEntryMs = sessionStartMs + GUARANTEE_TRIGGER_MS + 55_000;
-  const funnelExtreme = evaluateWallClockScheduler({
-    nowMs: guaranteePreEntryMs,
-    sessionStartMs,
-    selectedSymbols: ['EURUSD_otc'],
-    candidates: [blockedCand],
-    signalsInCurrentBlock: 0,
-    hasActivePendingSignal: false,
-    existingSignalKeys: new Set(),
-    signalMode: '10m_funnel',
-  });
-  assert.equal(funnelExtreme.action, 'WAIT');
-
-  // Clean champion in Phase 3 publishes normally
-  const phase3PreEntryMs = sessionStartMs + FUNNEL_PHASE2_END_MS + 55_000;
-  const funnelClean = evaluateWallClockScheduler({
-    nowMs: phase3PreEntryMs,
-    sessionStartMs,
-    selectedSymbols: ['GBPUSD_otc'],
-    candidates: [cleanCand],
-    signalsInCurrentBlock: 0,
-    hasActivePendingSignal: false,
-    existingSignalKeys: new Set(),
-    signalMode: '10m_funnel',
-  });
-  assert.equal(funnelClean.action, 'PUBLISH_FUNNEL_10M');
-  assert.equal(funnelClean.candidate?.symbol, 'GBPUSD_otc');
 });
 
 test('pickTopEligibleMarkets selects first 8 open markets meeting >=77% payout', () => {

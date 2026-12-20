@@ -71,7 +71,7 @@ export function initAnalyticsSafely(): void {
 
 export type SignalOutcome = 'PENDING' | 'DIRECT_WIN' | 'MTG_WIN' | 'LOSS' | 'DRAW';
 export type FirestoreSyncState = 'IDLE' | 'SYNCING' | 'SYNCED' | 'PERMISSION_DENIED' | 'ERROR';
-export type SignalFrequencyMode = '10m_funnel' | '1m' | 'auto_ai';
+export type SignalFrequencyMode = '1m' | 'auto_ai';
 export type AppLanguage = 'en' | 'bn';
 
 export interface SavedOtcSignal {
@@ -345,8 +345,7 @@ export interface UserOtcPreferences {
 
 export function normalizeSignalMode(raw: unknown): SignalFrequencyMode {
   if (raw === '1m') return '1m';
-  if (raw === 'auto_ai') return 'auto_ai';
-  return '10m_funnel';
+  return 'auto_ai';
 }
 
 function localPrefsKey(uid: string): string {

@@ -4,7 +4,6 @@ import {
   TEN_MIN_WINDOW_MS,
   UNVERIFIABLE_SETTLE_GRACE_SEC,
   createOtcSignalRecord,
-  evaluateTenMinFunnel,
   evaluateWallClockScheduler,
   filterMarketsByMinPayout,
   hasPendingResultTimedOut,
@@ -90,48 +89,6 @@ test('rankOtcCandidates favors structure-aligned high-accuracy OTC markets', () 
   assert.ok(ranked[0].accuracyScore > ranked[1].accuracyScore);
 });
 
-test('evaluateTenMinFunnel keeps all markets in 0–3m, prunes 1-by-1 in 3–7m, and isolates #1 in 7–10m', () => {
-  const syms = ['EURUSD_otc', 'GBPUSD_otc', 'USDJPY_otc', 'AUDUSD_otc'];
-  const cands = [
-    makeCandidate({ symbol: 'EURUSD_otc', rawConfidence: 88, payout: 91, volatilityRegime: 'HEALTHY' }),
-    makeCandidate({ symbol: 'GBPUSD_otc', rawConfidence: 76, payout: 84, volatilityRegime: 'HEALTHY' }),
-    makeCandidate({ symbol: 'USDJPY_otc', rawConfidence: 65, payout: 80, volatilityRegime: 'HIGH', blockedByTrap: true }),
-    makeCandidate({ symbol: 'AUDUSD_otc', rawConfidence: 60, payout: 78, volatilityRegime: 'HIGH' }),
-  ];
-  const ranked = rankOtcCandidates(cands);
-
-  const p1 = evaluateTenMinFunnel({
-    elapsedInCycleMs: 90_000, // 1m30s
-    selectedSymbols: syms,
-    rankedCandidates: ranked,
-    previouslyEliminated: [],
-  });
-  assert.equal(p1.phase, 'PHASE_1_SCAN_ALL');
-  assert.equal(p1.survivingSymbols.length, 4);
-
-  const p2Mid = evaluateTenMinFunnel({
-    elapsedInCycleMs: 5 * 60_000, // 5m00s
-    selectedSymbols: syms,
-    rankedCandidates: ranked,
-    previouslyEliminated: [],
-  });
-  assert.equal(p2Mid.phase, 'PHASE_2_ELIMINATE');
-  assert.ok(p2Mid.survivingSymbols.length < 4 && p2Mid.survivingSymbols.length >= 1);
-  assert.ok(p2Mid.survivingSymbols.includes('EURUSD_otc'));
-
-  const p3 = evaluateTenMinFunnel({
-    elapsedInCycleMs: 8 * 60_000, // 8m00s
-    selectedSymbols: syms,
-    rankedCandidates: ranked,
-    previouslyEliminated: [],
-  });
-  assert.equal(p3.phase, 'PHASE_3_SINGLE_BEST');
-  assert.deepEqual(p3.survivingSymbols, ['EURUSD_otc']);
-  assert.equal(p3.championSymbol, 'EURUSD_otc');
-  assert.equal(p3.eliminated.length, 3);
-  assert.equal(TEN_MIN_WINDOW_MS, 600_000);
-});
-
 test('settleOtcSignal resolves rapidly (+1s post-close) for DIRECT_WIN, MTG_WIN, LOSS, and DRAW', () => {
   const ranked = rankOtcCandidates([makeCandidate({ payout: 80 })])[0];
   const entryTime = 1_700_000_040;
@@ -192,15 +149,15 @@ test('sanitizeCandlesForChart removes bad values, dedupes, sorts, and repairs in
   assert.equal(cleaned[1].low, 1.2);
 });
 
-test('evaluateWallClockScheduler strictly separates 10m_funnel, 1m, and auto_ai modes and pauses during pending trades', () => {
+test('evaluateWallClockScheduler strictly separates 1m and auto_ai modes and pauses during pending trades', () => {
   const sessionStart = Math.floor(1_700_000_000_000 / 60_000) * 60_000;
   const at55s = sessionStart + 55_000;
   const at8m55s = sessionStart + 8 * 60_000 + 55_000;
   const strongCand = makeCandidate({ rawConfidence: 84, validForSignal: true, payout: 88 });
   const trapCand = makeCandidate({ symbol: 'GBPUSD_otc', blockedByTrap: true, direction: 'WAIT', validForSignal: false, rawConfidence: 50 });
 
-  // Global rule: ANY active pending signal pauses ALL 3 modes until settled
-  for (const mode of ['10m_funnel', '1m', 'auto_ai'] as const) {
+  // Global rule: ANY active pending signal pauses BOTH modes until settled
+  for (const mode of ['1m', 'auto_ai'] as const) {
     const paused = evaluateWallClockScheduler({
       nowMs: at8m55s,
       selectedSymbols: ['EURUSD_otc'],
@@ -253,33 +210,7 @@ test('evaluateWallClockScheduler strictly separates 10m_funnel, 1m, and auto_ai 
   });
   assert.equal(emitAuto.action, 'PUBLISH_AUTO_AI');
   assert.equal(emitAuto.candidate?.symbol, 'EURUSD_otc');
-
-  // 10m_funnel waits during 0–3m and fires on #1 survivor in 7–10m
-  const waitPhase1 = evaluateWallClockScheduler({
-    nowMs: at55s,
-    selectedSymbols: ['EURUSD_otc', 'GBPUSD_otc'],
-    candidates: [trapCand, strongCand],
-    signalsInCurrentBlock: 0,
-    hasActivePendingSignal: false,
-    existingSignalKeys: new Set(),
-    sessionStartMs: sessionStart,
-    signalMode: '10m_funnel',
-  });
-  assert.equal(waitPhase1.action, 'WAIT');
-  assert.equal(waitPhase1.funnel?.phase, 'PHASE_1_SCAN_ALL');
-
-  const emitPhase3 = evaluateWallClockScheduler({
-    nowMs: at8m55s,
-    selectedSymbols: ['EURUSD_otc', 'GBPUSD_otc'],
-    candidates: [trapCand, strongCand],
-    signalsInCurrentBlock: 0,
-    hasActivePendingSignal: false,
-    existingSignalKeys: new Set(),
-    sessionStartMs: sessionStart,
-    signalMode: '10m_funnel',
-  });
-  assert.equal(emitPhase3.action, 'PUBLISH_FUNNEL_10M');
-  assert.equal(emitPhase3.candidate?.symbol, 'EURUSD_otc');
+  assert.equal(TEN_MIN_WINDOW_MS, 600_000);
 });
 
 test('isSignalCyclePaused keeps analysis paused while PENDING and through brief result confirmation', () => {

@@ -40,7 +40,6 @@ import {
   settleOtcSignal,
   summarizeAccountPerformance,
   type MarketScanCandidate,
-  type TenMinFunnelStatus,
 } from '../engine/otcAnalysisScheduler';
 import {
   clearUserSignalsInCloud,
@@ -133,14 +132,13 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     >
   >(new Map());
 
-  // AI Auto Signal state (supports '10m_funnel', '1m', and 'auto_ai')
+  // AI Auto Signal state (supports '1m' and 'auto_ai')
   const [aiRunning, setAiRunning] = useState(false);
   const [sessionStartMs, setSessionStartMs] = useState<number | null>(null);
   const [mtgEnabled, setMtgEnabled] = useState(() =>
     typeof initialPrefs?.mtgEnabled === 'boolean' ? initialPrefs.mtgEnabled : true
   );
   const [scanResults, setScanResults] = useState<Record<string, MarketScanCandidate>>({});
-  const [funnelStatus, setFunnelStatus] = useState<TenMinFunnelStatus | null>(null);
   const [scanNote, setScanNote] = useState<string>(
     'Select ≥77% markets in Signals and tap Start Ai auto Signal.'
   );
@@ -150,9 +148,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   const aiRunTokenRef = useRef(0);
   const sessionStartRef = useRef<number | null>(null);
   const lastBlockIdRef = useRef<number>(-1);
-  const previouslyEliminatedRef = useRef<string[]>([]);
   const scanResultsRef = useRef<Record<string, MarketScanCandidate>>({});
-  const funnelStatusRef = useRef<TenMinFunnelStatus | null>(null);
   const signalsRef = useRef<SavedOtcSignal[]>([]);
   const selectedSymbolsRef = useRef<string[]>([]);
   const focusedSymbolRef = useRef<string>('');
@@ -476,16 +472,22 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       }
 
       try {
+        const previewCtrl = new AbortController();
+        const previewTimer = setTimeout(() => previewCtrl.abort(), 10_000);
         const previewRes = await fetch(
           `/api/pyquotex/analyze-preview?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&minConfidence=64&payout=${encodeURIComponent(String(payout))}`,
-          { cache: 'no-store' }
-        );
+          { cache: 'no-store', signal: previewCtrl.signal }
+        ).finally(() => clearTimeout(previewTimer));
         const data = (await previewRes.json().catch(() => null)) as PreviewResponse | null;
         if (!previewRes.ok || !data?.ok || !data.analysis || !data.structure) {
+          const fbCtrl = new AbortController();
+          const fbTimer = setTimeout(() => fbCtrl.abort(), 4_000);
           const cRes = await fetch(
-            `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&limit=30&backfill=0`,
-            { cache: 'no-store' }
-          ).catch(() => null);
+            `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&limit=30&backfill=0&fast=1`,
+            { cache: 'no-store', signal: fbCtrl.signal }
+          )
+            .catch(() => null)
+            .finally(() => clearTimeout(fbTimer));
           const cJson = cRes
             ? ((await cRes.json().catch(() => null)) as {
                 candles?: PyQuotexNormalizedCandle[];
@@ -533,10 +535,14 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               0;
 
         if (latestPrice <= 0) {
+          const priceCtrl = new AbortController();
+          const priceTimer = setTimeout(() => priceCtrl.abort(), 3_500);
           const priceRes = await fetch(
             `/api/pyquotex/price?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60`,
-            { cache: 'no-store' }
-          ).catch(() => null);
+            { cache: 'no-store', signal: priceCtrl.signal }
+          )
+            .catch(() => null)
+            .finally(() => clearTimeout(priceTimer));
           if (priceRes && priceRes.ok) {
             const pJson = (await priceRes.json().catch(() => null)) as {
               ok?: boolean;
@@ -607,12 +613,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           snrZone,
           trendContext,
           volatilityRegime,
-          mode:
-            signalModeRef.current === '10m_funnel'
-              ? 'FUNNEL_10M'
-              : signalModeRef.current === '1m'
-              ? 'EVERY_1M'
-              : 'AUTO_AI',
+          mode: signalModeRef.current === '1m' ? 'EVERY_1M' : 'AUTO_AI',
           entryTimeSec: targetEntrySec,
           payoutPct: payout,
         });
@@ -1089,11 +1090,10 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   // Persist a signal locally + into Firebase Firestore account + trigger self-learning AI Knowledge on settlement
   const persistSignal = useCallback(
     async (sig: SavedOtcSignal) => {
-      setSignals((prev) => {
-        const next = [sig, ...prev.filter((item) => item.id !== sig.id)].slice(0, 200);
-        writeLocalSignalCache(user.uid, next);
-        return next;
-      });
+      const nextSignals = [sig, ...signalsRef.current.filter((item) => item.id !== sig.id)].slice(0, 200);
+      signalsRef.current = nextSignals;
+      setSignals(nextSignals);
+      writeLocalSignalCache(user.uid, nextSignals);
       if (sig.finalOutcome !== 'PENDING' && !sig.resultUnverified) {
         const updatedKnowledge = learnFromSettledSignal(aiKnowledgeRef.current, sig);
         aiKnowledgeRef.current = updatedKnowledge;
@@ -1139,9 +1139,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         setSelectedSymbols(top8);
       }
 
-      previouslyEliminatedRef.current = [];
-      funnelStatusRef.current = null;
-      setFunnelStatus(null);
       lastBlockIdRef.current = 0;
 
       if (aiRunningRef.current) {
@@ -1349,7 +1346,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
       if (win.blockId !== lastBlockIdRef.current) {
         lastBlockIdRef.current = win.blockId;
-        previouslyEliminatedRef.current = [];
       }
 
       const signalsInCurrentBlock = signalsRef.current.filter(
@@ -1385,7 +1381,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         nowMs: now,
         selectedSymbols: targets,
         candidates: poolCandidates,
-        previouslyEliminated: previouslyEliminatedRef.current,
         signalsInCurrentBlock,
         hasActivePendingSignal,
         resultCooldownActive,
@@ -1395,34 +1390,16 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         signalMode: modeNow,
       });
 
-      // Freeze funnel updates while a signal is active or result banner is confirming
-      if (!hasActivePendingSignal && !resultCooldownActive) {
-        if (decision.funnel) {
-          funnelStatusRef.current = decision.funnel;
-          setFunnelStatus(decision.funnel);
-          previouslyEliminatedRef.current = decision.funnel.eliminated.map((e) => e.symbol);
-        } else {
-          funnelStatusRef.current = null;
-          setFunnelStatus(null);
-        }
-      }
-
       if (
         !hasActivePendingSignal &&
         !resultCooldownActive &&
-        (decision.action === 'PUBLISH_FUNNEL_10M' ||
-          decision.action === 'PUBLISH_EVERY_1M' ||
-          decision.action === 'PUBLISH_AUTO_AI') &&
+        (decision.action === 'PUBLISH_EVERY_1M' || decision.action === 'PUBLISH_AUTO_AI') &&
         decision.candidate
       ) {
         publishLockRef.current = true;
         try {
           const recMode: SavedOtcSignal['mode'] =
-            decision.action === 'PUBLISH_FUNNEL_10M'
-              ? 'FUNNEL_10M'
-              : decision.action === 'PUBLISH_EVERY_1M'
-              ? 'EVERY_1M'
-              : 'AUTO_AI';
+            decision.action === 'PUBLISH_EVERY_1M' ? 'EVERY_1M' : 'AUTO_AI';
           const newSignal = createOtcSignalRecord(
             decision.candidate,
             recMode,
@@ -1494,12 +1471,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           continue;
         }
 
-        // In 10m funnel Phase 2/3, only scan surviving markets to reduce latency & Render load!
-        const liveFunnel = funnelStatusRef.current;
-        const scanTargets =
-          signalModeRef.current === '10m_funnel' && liveFunnel && liveFunnel.survivingSymbols.length > 0
-            ? liveFunnel.survivingSymbols.filter((s) => targets.includes(s))
-            : targets;
+        const scanTargets = targets;
 
         const batchResults: Record<string, MarketScanCandidate> = {};
         let batchErr: string | null = null;
@@ -1523,6 +1495,14 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
             }
             if (res.cand) {
               batchResults[sym] = res.cand;
+              const mergedSingle = { ...scanResultsRef.current, [sym]: res.cand };
+              scanResultsRef.current = mergedSingle;
+              setScanResults(mergedSingle);
+              lastBatchReady = Object.keys(batchResults).length;
+              lastBatchError = null;
+              if (new Date().getSeconds() >= 50) {
+                await evaluateAndMaybePublish(targets);
+              }
             } else if (res.error && !batchErr) {
               batchErr = res.error;
             }
@@ -1540,14 +1520,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
         lastBatchReady = Object.keys(batchResults).length;
         lastBatchError = lastBatchReady === 0 ? batchErr : null;
-
-        if (lastBatchReady > 0) {
-          setScanResults((prev) => {
-            const next = { ...prev, ...batchResults };
-            scanResultsRef.current = next;
-            return next;
-          });
-        }
 
         await evaluateAndMaybePublish(targets);
 
@@ -1603,9 +1575,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       const start = Date.now();
       sessionStartRef.current = start;
       lastBlockIdRef.current = 0;
-      previouslyEliminatedRef.current = [];
-      funnelStatusRef.current = null;
-      setFunnelStatus(null);
       setSessionStartMs(start);
       setNowMs(start);
       setScanNote(`Analyzing all ${selectedSymbols.length} selected markets together...`);
@@ -1614,9 +1583,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       aiRunTokenRef.current += 1;
       sessionStartRef.current = null;
       lastBlockIdRef.current = -1;
-      previouslyEliminatedRef.current = [];
-      funnelStatusRef.current = null;
-      setFunnelStatus(null);
       setSessionStartMs(null);
       setAiRunning(false);
       setScanNote('Paused · Tap Start Ai auto Signal to reset from 00:00.');
@@ -1727,7 +1693,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     scanResults,
     scanNote,
     clockWindow,
-    funnelStatus,
     aiKnowledge,
     aiKnowledgeSync,
     onSyncAiKnowledge: syncAiKnowledgeAllLayers,

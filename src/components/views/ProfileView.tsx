@@ -153,13 +153,7 @@ export function ProfileView({ ctx }: { ctx: SharedViewContext }) {
           <button
             type="button"
             onClick={() =>
-              onChangeSignalMode(
-                signalMode === '10m_funnel'
-                  ? '1m'
-                  : signalMode === '1m'
-                  ? 'auto_ai'
-                  : '10m_funnel'
-              )
+              onChangeSignalMode(signalMode === '1m' ? 'auto_ai' : '1m')
             }
             className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition cursor-pointer text-left"
           >
@@ -171,11 +165,7 @@ export function ProfileView({ ctx }: { ctx: SharedViewContext }) {
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-mono font-bold text-[#16C784]">
-                {signalMode === '10m_funnel'
-                  ? '10m Funnel'
-                  : signalMode === '1m'
-                  ? 'Every 1m'
-                  : 'Auto AI'}
+                {signalMode === '1m' ? 'Every 1m' : 'Auto AI'}
               </span>
               <ChevronRight className="w-4 h-4 text-slate-500" />
             </div>

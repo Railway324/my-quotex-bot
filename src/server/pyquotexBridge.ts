@@ -31,6 +31,7 @@ import { evaluateOtcBlueprintSnapshot } from '../engine/otcBlueprintEngine.ts';
 
 const REQUEST_TIMEOUT_MS = 12_000;
 const HISTORY_TIMEOUT_MS = 28_000;
+const BG_HISTORY_TIMEOUT_MS = 12_000;
 const MERGED_CACHE_TTL_MS = 15_000;
 const PREVIEW_CACHE_TTL_MS = 20_000;
 const HIGH_PRIORITY_CACHE_TTL_MS = 5_000;
@@ -272,6 +273,12 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         if (backfillQueue.length > 0) pumpBackfillQueue(600);
         return;
       }
+      // Keep the :45..:08 window (pre-entry signal scan + candle close settlement) clear of slow background backfills
+      const secOfMin = new Date().getSeconds();
+      if (secOfMin >= 45 || secOfMin <= 8) {
+        if (backfillQueue.length > 0) pumpBackfillQueue(2_000);
+        return;
+      }
       const nowMs = Date.now();
       let pickedIdx = -1;
       for (let i = 0; i < backfillQueue.length; i += 1) {
@@ -364,7 +371,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       const upstream = await proxyJson(
         `/api/pyquotex/candles/history?${histQs.toString()}`,
         undefined,
-        HISTORY_TIMEOUT_MS
+        BG_HISTORY_TIMEOUT_MS
       );
       if (!upstream.ok) {
         shortHistoryRetryAfter.set(cacheKey, Date.now() + SHORT_HISTORY_BACKOFF_MS);
@@ -422,7 +429,14 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     marketType: PyQuotexMarketType,
     period: number,
     requestedLimit: number,
-    options?: { allowBackfill?: boolean; forceFresh?: boolean; highPriority?: boolean; fast?: boolean; maxAgeMs?: number }
+    options?: {
+      allowBackfill?: boolean;
+      forceFresh?: boolean;
+      highPriority?: boolean;
+      fast?: boolean;
+      preferTipOverHistory?: boolean;
+      maxAgeMs?: number;
+    }
   ): Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
     const cacheKey = `${symbol}:${marketType}:${period}`;
     const nowMs = Date.now();
@@ -430,6 +444,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const forceFresh = Boolean(options?.forceFresh);
     const highPriority = Boolean(options?.highPriority);
     const fast = Boolean(options?.fast);
+    const preferTipOverHistory = Boolean(options?.preferTipOverHistory);
     const allowBackfill = options?.allowBackfill !== false;
     const cacheTtl = options?.maxAgeMs ?? (highPriority ? HIGH_PRIORITY_CACHE_TTL_MS : MERGED_CACHE_TTL_MS);
 
@@ -486,8 +501,9 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           ? Math.min(Math.max(requestedLimit, 20), 60)
           : Math.max(requestedLimit, TARGET_CHART_CANDLES);
         const isShortHistory = !curCached || curCached.candles.length < TARGET_CHART_CANDLES;
-        // When a market is cold/short and the caller didn't ask for a tiny fast tip, fetch /candles/history directly!
-        const useDeepHistoryRoute = !forceFresh && !fast && isShortHistory && targetForCall >= 120;
+        // When a market is cold/short and the caller didn't ask for a fast tip (e.g. direct chart loads), fetch /candles/history directly!
+        const useDeepHistoryRoute =
+          !forceFresh && !fast && !preferTipOverHistory && isShortHistory && targetForCall >= 120;
 
         let upstream: { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string };
         if (useDeepHistoryRoute) {
@@ -514,7 +530,15 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
             upstream = await proxyJson(`/api/pyquotex/candles?${tipQs.toString()}`, undefined, REQUEST_TIMEOUT_MS);
           }
         } else {
-          const tipLimit = forceFresh ? targetForCall : isShortHistory ? 120 : 35;
+          const tipLimit = forceFresh
+            ? targetForCall
+            : preferTipOverHistory
+            ? isShortHistory
+              ? 60
+              : 35
+            : isShortHistory
+            ? 120
+            : 35;
           const qs = new URLSearchParams({
             symbol,
             marketType,
@@ -1043,6 +1067,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
 
     const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 320, {
       maxAgeMs: PREVIEW_CACHE_TTL_MS,
+      preferTipOverHistory: true,
+      allowBackfill: true,
     });
     if (!upstream.ok) {
       res.json({

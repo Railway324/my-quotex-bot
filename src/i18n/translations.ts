@@ -45,8 +45,6 @@ export interface AppCopy {
   hideQuant: string;
   modeEvery1m: string;
   modeEvery1mDesc: string;
-  mode10mFunnel: string;
-  mode10mFunnelDesc: string;
   modeAutoAi: string;
   modeAutoAiDesc: string;
   mtgLabel: string;
@@ -118,7 +116,7 @@ const EN_COPY: AppCopy = {
   feedOffline: 'Offline',
   autoSniperBadge: 'Auto High-Accuracy',
   autoSniperTitle: 'Super Sniper',
-  autoSniperMeta: '1s Feed · 10m Funnel · 1m · Auto AI · AI Knowledge',
+  autoSniperMeta: '1s Feed · Every 1m · Auto AI · AI Knowledge',
   viewDetails: 'View Details →',
   selectMarkets: 'Select Markets',
   selectMarketsHint: 'Only ≥77% payout markets stay selected (<77% auto-removed) · Tap name for chart',
@@ -142,8 +140,6 @@ const EN_COPY: AppCopy = {
   hideQuant: 'Hide',
   modeEvery1m: 'Every 1 Min',
   modeEvery1mDesc: '1 signal per min after prior closes',
-  mode10mFunnel: '10m Funnel',
-  mode10mFunnelDesc: '3m all → 4m prune weak → 3m #1 best',
   modeAutoAi: 'Auto AI',
   modeAutoAiDesc: 'Continuous scan · fires on clean setup',
   mtgLabel: '1-Step MTG',
@@ -215,7 +211,7 @@ const BN_COPY: AppCopy = {
   feedOffline: 'অফলাইন',
   autoSniperBadge: 'অটো হাই-অ্যাকুরেসি',
   autoSniperTitle: 'সুপার স্নাইপার',
-  autoSniperMeta: '১সেঃ ফিড · ১০মি ফানেল · ১মি · অটো AI · AI নলেজ',
+  autoSniperMeta: '১সেঃ ফিড · ১মি · অটো AI · AI নলেজ',
   viewDetails: 'বিস্তারিত দেখুন →',
   selectMarkets: 'মার্কেট নির্বাচন',
   selectMarketsHint: '৭৭%+ পেআউট মার্কেট নির্বাচন করুন (<৭৭% অটো আনসিলেক্ট হবে) · নামে ট্যাপ করলে চার্ট খুলবে',
@@ -239,8 +235,6 @@ const BN_COPY: AppCopy = {
   hideQuant: 'লুকান',
   modeEvery1m: 'প্রতি ১ মিনিটে',
   modeEvery1mDesc: 'সিগন্যাল শেষ হলেই প্রতি মিনিটে ১টি',
-  mode10mFunnel: '১০মি ফানেল',
-  mode10mFunnelDesc: '৩মি সব → ৪মি খারাপ বাদ → ৩মি #১ সেরা',
   modeAutoAi: 'অটো AI',
   modeAutoAiDesc: 'সার্বক্ষণিক এআই · ভালো সেটাপে সিগন্যাল',
   mtgLabel: '১-ধাপ MTG',
@@ -280,7 +274,7 @@ const BN_COPY: AppCopy = {
   localCache: 'লোকাল ক্যাশ',
   retrySync: 'রিট্রাই সিঙ্ক',
   accountActive: 'ভেরিফায়েড অ্যাকাউন্ট',
-  signalModeRow: 'সিগন্যাল মোড (১০মি ফানেল / ১মি / অটো)',
+  signalModeRow: 'সিগন্যাল মোড (১মি / অটো AI)',
   riskMgmtRow: 'রিস্ক ম্যানেজমেন্ট (MTG)',
   appSettingsRow: 'মার্কেট ও ভাষা সেটিংস',
   consoleRow: 'সিস্টেম কনসোল (PyQuotex)',
