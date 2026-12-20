@@ -205,7 +205,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
         symbol: sym,
         marketType: type,
         period: String(period),
-        limit: '120',
+        limit: '300',
       }).toString();
 
       const [candlesRes, priceRes] = await Promise.all([

@@ -418,7 +418,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         const data = (await previewRes.json().catch(() => null)) as PreviewResponse | null;
         if (!previewRes.ok || !data?.ok || !data.analysis || !data.structure) {
           const cRes = await fetch(
-            `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&limit=30`,
+            `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&limit=30&backfill=0`,
             { cache: 'no-store' }
           ).catch(() => null);
           const cJson = cRes
@@ -696,7 +696,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       const pendingTargets = targets.filter((sym) => {
         if (sym === focusedSymbolRef.current) return false;
         const cached = clientCandleCacheRef.current.get(`${sym}:${period}`);
-        return !cached || cached.candles.length < 120 || now - cached.fetchedAtMs > 25_000;
+        return !cached || cached.candles.length < 300 || now - cached.fetchedAtMs > 25_000;
       });
       if (pendingTargets.length === 0) return;
 
@@ -707,12 +707,12 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           const inferredType: PyQuotexMarketType = sym.endsWith('_otc') ? 'OTC' : 'REAL';
           const cacheKey = `${sym}:${period}`;
           const existing = clientCandleCacheRef.current.get(cacheKey);
-          const needsDeep = !existing || existing.candles.length < 120;
+          const needsDeep = !existing || existing.candles.length < 300;
           try {
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 9000);
+            const timer = setTimeout(() => controller.abort(), 14000);
             const res = await fetch(
-              `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=240&fast=1${
+              `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=300&fast=1${
                 needsDeep ? '&backfill=1' : ''
               }`,
               { cache: 'no-store', signal: controller.signal }
@@ -729,7 +729,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               existing && existing.candles.length > 0
                 ? mergePyQuotexCandles(existing.candles, incoming, period, {
                     nowSec: Math.floor(Date.now() / 1000),
-                    limit: 260,
+                    limit: 420,
                   })
                 : incoming;
             clientCandleCacheRef.current.set(cacheKey, {
@@ -765,11 +765,11 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       const inferredType: PyQuotexMarketType = focusedSymbol.endsWith('_otc') ? 'OTC' : 'REAL';
       const cachedEntry = clientCandleCacheRef.current.get(chartKey);
       const hasCached = Boolean(cachedEntry && cachedEntry.candles.length > 0);
-      const needsDeepHistory = !cachedEntry || cachedEntry.candles.length < 120;
+      const needsDeepHistory = !cachedEntry || cachedEntry.candles.length < 300;
       if (!silent && !hasCached) setChartLoading(true);
       try {
         const res = await fetch(
-          `/api/pyquotex/candles?symbol=${encodeURIComponent(focusedSymbol)}&marketType=${inferredType}&period=${period}&limit=240&priority=high${
+          `/api/pyquotex/candles?symbol=${encodeURIComponent(focusedSymbol)}&marketType=${inferredType}&period=${period}&limit=300&priority=high${
             needsDeepHistory ? '&backfill=1' : ''
           }${!hasCached ? '&fast=1' : ''}`,
           { cache: 'no-store' }
@@ -797,7 +797,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               ? incomingCandles
               : mergePyQuotexCandles(prev, incomingCandles, period, {
                   nowSec: Math.floor(Date.now() / 1000),
-                  limit: 260,
+                  limit: 420,
                 });
           clientCandleCacheRef.current.set(chartKey, {
             candles: next,
