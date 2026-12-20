@@ -9,8 +9,9 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 load_dotenv()
@@ -80,6 +81,19 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(Exception)
+async def global_exception_handler(_request: Request, exc: Exception):
+    safe_msg = connector._safe_error_text(exc) if hasattr(connector, "_safe_error_text") else "Transient service error."
+    return JSONResponse(
+        status_code=503,
+        content={
+            "ok": False,
+            "source": "pyquotex",
+            "error": safe_msg,
+        },
+    )
+
+
 class OtpPayload(BaseModel):
     code: str = Field(..., min_length=4, max_length=12)
 
@@ -110,6 +124,24 @@ async def get_candles(
     if err:
         raise HTTPException(status_code=400, detail=err)
     return await connector.get_candles(
+        symbol=symbol,
+        market_type=market_type,
+        period=period,
+        limit=limit,
+    )
+
+
+@app.get("/api/pyquotex/candles/history", dependencies=[Depends(verify_bearer_token)])
+async def get_candles_history(
+    symbol: str = Query(..., min_length=3, max_length=32),
+    market_type: str = Query(..., alias="marketType"),
+    period: int = Query(default=60),
+    limit: int = Query(default=240, ge=1, le=1000),
+):
+    err = validate_symbol_and_category(symbol, market_type)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    return await connector.get_candles_history(
         symbol=symbol,
         market_type=market_type,
         period=period,
@@ -154,6 +186,11 @@ async def submit_otp(payload: OtpPayload):
     return result
 
 
+@app.post("/api/pyquotex/session-reset", dependencies=[Depends(verify_bearer_token)])
+async def reset_session():
+    return await connector.reset_session_streams()
+
+
 @app.websocket("/ws/pyquotex/market")
 async def ws_market_stream(
     websocket: WebSocket,
@@ -175,10 +212,11 @@ async def ws_market_stream(
         return
 
     await websocket.accept()
-    backoff_sec = 1.5
+    backoff_sec = 1.0
     last_heartbeat_at = asyncio.get_running_loop().time()
     try:
         while True:
+            cycle_start = asyncio.get_running_loop().time()
             try:
                 snapshot = await connector.get_realtime_snapshot(
                     symbol=symbol,
@@ -186,7 +224,7 @@ async def ws_market_stream(
                     period=period,
                 )
                 await websocket.send_json(snapshot)
-                backoff_sec = 1.5
+                backoff_sec = 1.0
                 now_mono = asyncio.get_running_loop().time()
                 if now_mono - last_heartbeat_at >= 20.0:
                     await websocket.send_json(
@@ -201,17 +239,21 @@ async def ws_market_stream(
             except WebSocketDisconnect:
                 raise
             except Exception:
-                await websocket.send_json(
-                    {
-                        "type": "status",
-                        "source": "pyquotex",
-                        "connected": False,
-                        "status": "RECONNECTING",
-                        "error": "Transient stream interruption. Retrying automatically.",
-                    }
-                )
+                try:
+                    await websocket.send_json(
+                        {
+                            "type": "status",
+                            "source": "pyquotex",
+                            "connected": False,
+                            "status": "RECONNECTING",
+                            "error": "Transient stream interruption. Retrying automatically.",
+                        }
+                    )
+                except Exception:
+                    break
                 backoff_sec = min(backoff_sec * 1.5, 15.0)
-            await asyncio.sleep(backoff_sec)
+            elapsed = asyncio.get_running_loop().time() - cycle_start
+            await asyncio.sleep(max(0.25, backoff_sec - elapsed))
     except WebSocketDisconnect:
         return
     except Exception:

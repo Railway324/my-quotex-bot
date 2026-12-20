@@ -1,0 +1,1466 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  formatUtc6,
+  type PyQuotexMarketItem,
+  type PyQuotexMarketType,
+  type PyQuotexNormalizedCandle,
+} from '../engine/pyquotex';
+import {
+  applyLivePriceTick,
+  mergePyQuotexCandles,
+  type EngineAnalysisSummary,
+  type MarketStructureAnalysis,
+} from '../engine/pyquotexStructure';
+import type { OtcPatternSignalResult } from '../engine/otcCandlePatterns';
+import {
+  createInitialAiKnowledgeState,
+  evaluateAiKnowledgePlan,
+  learnFromSettledSignal,
+  type PersistentAiKnowledgeState,
+} from '../engine/aiKnowledgeEngine';
+import {
+  MIN_PAYOUT_THRESHOLD,
+  TEN_MIN_WINDOW_MS,
+  computeWallClockTenMinWindow,
+  createOtcSignalRecord,
+  evaluateWallClockScheduler,
+  filterMarketsByMinPayout,
+  hasSignalSettledStateChanged,
+  isSignalCyclePaused,
+  settleOtcSignal,
+  summarizeAccountPerformance,
+  type MarketScanCandidate,
+  type TenMinFunnelStatus,
+} from '../engine/otcAnalysisScheduler';
+import {
+  clearUserSignalsInCloud,
+  loadAiKnowledgeFromCloud,
+  loadUserPreferences,
+  normalizeSignalMode,
+  readLocalAiKnowledge,
+  readLocalPreferences,
+  readLocalSignalCache,
+  saveAiKnowledgeToCloud,
+  saveUserPreferences,
+  saveUserSignalToCloud,
+  subscribeUserSignals,
+  writeLocalSignalCache,
+  type AppLanguage,
+  type FirestoreSyncState,
+  type SavedOtcSignal,
+  type SignalFrequencyMode,
+} from '../services/firebaseClient';
+import { getAppCopy } from '../i18n/translations';
+import { BottomNav } from './views/BottomNav';
+import { DashboardView } from './views/DashboardView';
+import { SignalsView } from './views/SignalsView';
+import { HistoryView } from './views/HistoryView';
+import { ProfileView } from './views/ProfileView';
+import type { AppTab, SharedViewContext, StatusPayload } from './views/types';
+
+interface OtcAnalysisPageProps {
+  user: User;
+  isVisible?: boolean;
+  onOpenConsole: () => void;
+}
+
+interface PreviewResponse {
+  ok: boolean;
+  candleCount?: number;
+  currentPrice?: number | null;
+  latestCandleOpen?: number | null;
+  previousCandleClose?: number | null;
+  analysis?: EngineAnalysisSummary;
+  structure?: MarketStructureAnalysis;
+  patternSignal?: OtcPatternSignalResult;
+  error?: string;
+}
+
+export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAnalysisPageProps) {
+  const initialPrefs = useMemo(() => readLocalPreferences(user.uid), [user.uid]);
+
+  const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
+  const [language, setLanguage] = useState<AppLanguage>(
+    initialPrefs?.language === 'bn' ? 'bn' : 'en'
+  );
+  const [signalMode, setSignalMode] = useState<SignalFrequencyMode>(() =>
+    normalizeSignalMode(initialPrefs?.signalMode)
+  );
+  const [status, setStatus] = useState<StatusPayload | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [marketType, setMarketType] = useState<PyQuotexMarketType>(
+    initialPrefs?.marketType === 'REAL' ? 'REAL' : 'OTC'
+  );
+  const [otcMarkets, setOtcMarkets] = useState<PyQuotexMarketItem[]>([]);
+  const [realMarkets, setRealMarkets] = useState<PyQuotexMarketItem[]>([]);
+  // ZERO pre-selected markets on boot: user explicitly chooses markets
+  const [selectedSymbols, setSelectedSymbols] = useState<string[]>([]);
+  const [focusedSymbol, setFocusedSymbol] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [period, setPeriod] = useState<number>(() =>
+    typeof initialPrefs?.period === 'number' && initialPrefs.period >= 60 ? initialPrefs.period : 60
+  );
+
+  // Focused chart live data + ephemeral session cache (zero flash on pair switch)
+  const [candles, setCandles] = useState<PyQuotexNormalizedCandle[]>([]);
+  const [chartLoading, setChartLoading] = useState(false);
+  const [chartError, setChartError] = useState<string | null>(null);
+  const [livePrice, setLivePrice] = useState<number | null>(null);
+  const [priceTickDir, setPriceTickDir] = useState<'UP' | 'DOWN' | 'FLAT'>('FLAT');
+  const [chartStructure, setChartStructure] = useState<MarketStructureAnalysis | null>(null);
+  const prevPriceRef = useRef<number | null>(null);
+  const priceInFlightRef = useRef(false);
+  const activeChartKeyRef = useRef<string>('');
+  const clientCandleCacheRef = useRef<
+    Map<
+      string,
+      {
+        candles: PyQuotexNormalizedCandle[];
+        structure: MarketStructureAnalysis | null;
+        fetchedAtMs: number;
+      }
+    >
+  >(new Map());
+
+  // AI Auto Signal state (supports '10m_funnel', '1m', and 'auto_ai')
+  const [aiRunning, setAiRunning] = useState(false);
+  const [sessionStartMs, setSessionStartMs] = useState<number | null>(null);
+  const [mtgEnabled, setMtgEnabled] = useState(() =>
+    typeof initialPrefs?.mtgEnabled === 'boolean' ? initialPrefs.mtgEnabled : true
+  );
+  const [scanResults, setScanResults] = useState<Record<string, MarketScanCandidate>>({});
+  const [funnelStatus, setFunnelStatus] = useState<TenMinFunnelStatus | null>(null);
+  const [scanNote, setScanNote] = useState<string>(
+    'Select ≥77% markets in Signals and tap Start Ai auto Signal.'
+  );
+  const [dismissedSignalIds, setDismissedSignalIds] = useState<Record<string, boolean>>({});
+  const [recentSettledSignal, setRecentSettledSignal] = useState<SavedOtcSignal | null>(null);
+  const [resultResumeAtMs, setResultResumeAtMs] = useState<number | null>(null);
+  const aiRunTokenRef = useRef(0);
+  const sessionStartRef = useRef<number | null>(null);
+  const lastBlockIdRef = useRef<number>(-1);
+  const previouslyEliminatedRef = useRef<string[]>([]);
+  const scanResultsRef = useRef<Record<string, MarketScanCandidate>>({});
+  const funnelStatusRef = useRef<TenMinFunnelStatus | null>(null);
+  const signalsRef = useRef<SavedOtcSignal[]>([]);
+  const selectedSymbolsRef = useRef<string[]>([]);
+  const focusedSymbolRef = useRef<string>('');
+  const candlesRef = useRef<PyQuotexNormalizedCandle[]>([]);
+  const mtgEnabledRef = useRef<boolean>(true);
+  const signalModeRef = useRef<SignalFrequencyMode>(signalMode);
+  const languageRef = useRef<AppLanguage>(language);
+  const livePriceRef = useRef<number | null>(null);
+  const marketBySymbolRef = useRef<Map<string, PyQuotexMarketItem>>(new Map());
+  const prefsLoadedRef = useRef(false);
+  const settleInFlightRef = useRef(false);
+  const publishLockRef = useRef(false);
+  const bgSnapshotInFlightRef = useRef(false);
+  const resultResumeAtMsRef = useRef<number | null>(null);
+  const recentResultTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Persistent Self-Learning AI Knowledge (stored permanently in Firestore + localStorage fallback)
+  const [aiKnowledge, setAiKnowledge] = useState<PersistentAiKnowledgeState>(
+    () => readLocalAiKnowledge(user.uid) ?? createInitialAiKnowledgeState()
+  );
+  const aiKnowledgeRef = useRef<PersistentAiKnowledgeState>(aiKnowledge);
+
+  // Firebase account-synced signal history
+  const [signals, setSignals] = useState<SavedOtcSignal[]>(() => readLocalSignalCache(user.uid));
+  const [syncState, setSyncState] = useState<FirestoreSyncState>('IDLE');
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncRetryKey, setSyncRetryKey] = useState(0);
+
+  useEffect(() => {
+    signalsRef.current = signals;
+  }, [signals]);
+
+  useEffect(() => {
+    aiKnowledgeRef.current = aiKnowledge;
+  }, [aiKnowledge]);
+
+  useEffect(() => {
+    scanResultsRef.current = scanResults;
+  }, [scanResults]);
+
+  useEffect(() => {
+    selectedSymbolsRef.current = selectedSymbols;
+  }, [selectedSymbols]);
+
+  useEffect(() => {
+    focusedSymbolRef.current = focusedSymbol;
+  }, [focusedSymbol]);
+
+  useEffect(() => {
+    mtgEnabledRef.current = mtgEnabled;
+  }, [mtgEnabled]);
+
+  useEffect(() => {
+    signalModeRef.current = signalMode;
+  }, [signalMode]);
+
+  useEffect(() => {
+    languageRef.current = language;
+  }, [language]);
+
+  useEffect(() => {
+    candlesRef.current = candles;
+  }, [candles]);
+
+  useEffect(() => {
+    livePriceRef.current = livePrice;
+  }, [livePrice]);
+
+  // 1-second live clock
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Wipe ephemeral candle caches & stop background PyQuotex streams when exiting app (never deletes Firestore AI Knowledge!)
+  useEffect(() => {
+    const cleanupSessionCandles = () => {
+      clientCandleCacheRef.current.clear();
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        navigator.sendBeacon('/api/pyquotex/session-cleanup');
+      } else {
+        void fetch('/api/pyquotex/session-cleanup', { method: 'POST', keepalive: true }).catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', cleanupSessionCandles);
+    window.addEventListener('beforeunload', cleanupSessionCandles);
+    return () => {
+      window.removeEventListener('pagehide', cleanupSessionCandles);
+      window.removeEventListener('beforeunload', cleanupSessionCandles);
+    };
+  }, []);
+
+  // Real-time Firebase Firestore subscription scoped to user.uid
+  useEffect(() => {
+    setSignals(readLocalSignalCache(user.uid));
+    const unsub = subscribeUserSignals(
+      user.uid,
+      (cloudSignals) => setSignals(cloudSignals),
+      (state, err) => {
+        setSyncState(state);
+        setSyncError(err ?? null);
+      }
+    );
+    return () => unsub();
+  }, [user.uid, syncRetryKey]);
+
+  // Load permanent AI Knowledge from cloud on login
+  useEffect(() => {
+    void loadAiKnowledgeFromCloud(user.uid).then((loaded) => {
+      if (loaded) {
+        setAiKnowledge(loaded);
+        aiKnowledgeRef.current = loaded;
+      }
+    });
+  }, [user.uid]);
+
+  useEffect(() => {
+    if (syncState !== 'PERMISSION_DENIED' && syncState !== 'ERROR') return;
+    const retry = () => setSyncRetryKey((k) => k + 1);
+    const id = setInterval(retry, 15_000);
+    window.addEventListener('focus', retry);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('focus', retry);
+    };
+  }, [syncState]);
+
+  // Load saved user preferences (never restores auto-selected symbols)
+  useEffect(() => {
+    void loadUserPreferences(user.uid).then((prefs) => {
+      if (prefs) {
+        if (prefs.marketType === 'OTC' || prefs.marketType === 'REAL') {
+          setMarketType(prefs.marketType);
+        }
+        if (typeof prefs.mtgEnabled === 'boolean') {
+          setMtgEnabled(prefs.mtgEnabled);
+        }
+        if (prefs.signalMode) {
+          setSignalMode(normalizeSignalMode(prefs.signalMode));
+        }
+        if (prefs.language === 'en' || prefs.language === 'bn') {
+          setLanguage(prefs.language);
+        }
+        if (typeof prefs.period === 'number' && prefs.period >= 60) {
+          setPeriod(prefs.period);
+        }
+      }
+      prefsLoadedRef.current = true;
+    });
+  }, [user.uid]);
+
+  // Persist user preferences cleanly (excluding selectedSymbols so every launch starts with 0 selected)
+  useEffect(() => {
+    if (!prefsLoadedRef.current) return;
+    const id = setTimeout(() => {
+      void saveUserPreferences(user.uid, {
+        focusedSymbol: focusedSymbol || undefined,
+        period,
+        marketType,
+        mtgEnabled,
+        signalMode,
+        language,
+      });
+    }, 300);
+    return () => clearTimeout(id);
+  }, [user.uid, focusedSymbol, period, marketType, mtgEnabled, signalMode, language]);
+
+  // Poll PyQuotex status and live markets catalogue + enforce auto-deselect < 77% payout
+  const fetchStatusAndMarkets = useCallback(async () => {
+    try {
+      const [sRes, mRes] = await Promise.all([
+        fetch('/api/pyquotex/status', { cache: 'no-store' }),
+        fetch('/api/pyquotex/markets', { cache: 'no-store' }),
+      ]);
+      if (sRes.ok) {
+        const sJson = (await sRes.json()) as StatusPayload;
+        setStatus(sJson);
+      }
+      if (mRes.ok) {
+        const mJson = (await mRes.json()) as {
+          realMarkets?: PyQuotexMarketItem[];
+          otcMarkets?: PyQuotexMarketItem[];
+        };
+        const nextOtc = Array.isArray(mJson.otcMarkets) ? mJson.otcMarkets : [];
+        const nextReal = Array.isArray(mJson.realMarkets) ? mJson.realMarkets : [];
+        setOtcMarkets(nextOtc);
+        setRealMarkets(nextReal);
+
+        const combinedPool = [...nextOtc, ...nextReal];
+        if (combinedPool.length > 0 && selectedSymbolsRef.current.length > 0) {
+          const { kept, dropped } = filterMarketsByMinPayout(
+            selectedSymbolsRef.current,
+            combinedPool,
+            MIN_PAYOUT_THRESHOLD
+          );
+          if (dropped.length > 0) {
+            setSelectedSymbols(kept);
+            selectedSymbolsRef.current = kept;
+            const droppedNames = dropped.map((d) => d.name).slice(0, 3).join(', ');
+            setScanNote(`Auto-deselected (<77% / Closed): ${droppedNames}`);
+          }
+        }
+      }
+    } catch {
+      // Keep last known market list on transient blip
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchStatusAndMarkets();
+    const id = setInterval(() => void fetchStatusAndMarkets(), 20_000);
+    return () => clearInterval(id);
+  }, [fetchStatusAndMarkets]);
+
+  const marketBySymbol = useMemo(() => {
+    const map = new Map<string, PyQuotexMarketItem>();
+    for (const m of [...otcMarkets, ...realMarkets]) map.set(m.symbol, m);
+    return map;
+  }, [otcMarkets, realMarkets]);
+
+  useEffect(() => {
+    marketBySymbolRef.current = marketBySymbol;
+  }, [marketBySymbol]);
+
+  const scanSingleMarket = useCallback(
+    async (sym: string): Promise<{ cand: MarketScanCandidate | null; error?: string }> => {
+      const mInfo = marketBySymbolRef.current.get(sym);
+      const inferredType: PyQuotexMarketType = sym.endsWith('_otc') ? 'OTC' : 'REAL';
+      const mName = mInfo?.name ?? sym;
+      const payout = mInfo?.payout1m && mInfo.payout1m > 0 ? mInfo.payout1m : 80;
+
+      if (mInfo && (!mInfo.isOpen || (mInfo.payout1m !== null && mInfo.payout1m < MIN_PAYOUT_THRESHOLD))) {
+        return { cand: null, error: `${mName} below ${MIN_PAYOUT_THRESHOLD}% or closed` };
+      }
+
+      try {
+        const previewRes = await fetch(
+          `/api/pyquotex/analyze-preview?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&minConfidence=64`,
+          { cache: 'no-store' }
+        );
+        const data = (await previewRes.json().catch(() => null)) as PreviewResponse | null;
+        if (!previewRes.ok || !data?.ok || !data.analysis || !data.structure) {
+          const cRes = await fetch(
+            `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&limit=30`,
+            { cache: 'no-store' }
+          ).catch(() => null);
+          const cJson = cRes
+            ? ((await cRes.json().catch(() => null)) as {
+                candles?: PyQuotexNormalizedCandle[];
+                currentPrice?: number | null;
+              } | null)
+            : null;
+          const bars = Array.isArray(cJson?.candles) ? cJson.candles : [];
+          if (bars.length > 0) {
+            const lastBar = bars[bars.length - 1];
+            const prevBar = bars.length >= 2 ? bars[bars.length - 2] : undefined;
+            return {
+              cand: {
+                symbol: sym,
+                marketName: mName,
+                marketType: inferredType,
+                direction: lastBar.close >= lastBar.open ? 'CALL' : 'PUT',
+                rawConfidence: 60,
+                payout,
+                validForSignal: false,
+                structureTrend: 'RANGING',
+                trendLabel: 'LIVE STREAM',
+                structureBreak: null,
+                confirmations: [],
+                contradictions: [],
+                rejectionReason: data?.error ?? 'Limited candle history',
+                price:
+                  typeof cJson?.currentPrice === 'number' && cJson.currentPrice > 0
+                    ? cJson.currentPrice
+                    : lastBar.close,
+                latestOpen: lastBar.open,
+                prevClose: prevBar?.close ?? null,
+                candleCount: bars.length,
+                lastCandleTimeSec: lastBar.time,
+              },
+            };
+          }
+          return { cand: null, error: data?.error ?? 'Candle feed busy' };
+        }
+
+        let latestPrice =
+          typeof data.currentPrice === 'number' && data.currentPrice > 0
+            ? data.currentPrice
+            : data.structure.lastHigh?.price ??
+              (sym === focusedSymbolRef.current ? livePriceRef.current : null) ??
+              0;
+
+        if (latestPrice <= 0) {
+          const priceRes = await fetch(
+            `/api/pyquotex/price?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60`,
+            { cache: 'no-store' }
+          ).catch(() => null);
+          if (priceRes && priceRes.ok) {
+            const pJson = (await priceRes.json().catch(() => null)) as {
+              ok?: boolean;
+              price?: number | null;
+              currentPrice?: number | null;
+            } | null;
+            const liveP =
+              pJson && typeof pJson.price === 'number' && pJson.price > 0
+                ? pJson.price
+                : pJson && typeof pJson.currentPrice === 'number' && pJson.currentPrice > 0
+                ? pJson.currentPrice
+                : null;
+            if (pJson?.ok && liveP !== null) {
+              latestPrice = liveP;
+            }
+          }
+        }
+
+        // Combine legacy strategy analysis with enhanced 4-candle pattern + strict Hammer/Doji + S/R + trap checks
+        const pat = data.patternSignal;
+        const legacyDir: 'CALL' | 'PUT' | 'WAIT' =
+          data.analysis.bias === 'UP'
+            ? 'CALL'
+            : data.analysis.bias === 'DOWN'
+            ? 'PUT'
+            : 'WAIT';
+        const patDir: 'CALL' | 'PUT' | 'WAIT' =
+          pat && pat.direction === 'UP'
+            ? 'CALL'
+            : pat && pat.direction === 'DOWN'
+            ? 'PUT'
+            : 'WAIT';
+
+        const resolvedDirection: 'CALL' | 'PUT' | 'WAIT' =
+          pat && !pat.blockedByTrap && pat.sequenceMatched && patDir !== 'WAIT'
+            ? patDir
+            : legacyDir !== 'WAIT'
+            ? legacyDir
+            : pat && !pat.blockedByTrap && patDir !== 'WAIT'
+            ? patDir
+            : 'WAIT';
+
+        const baseConf =
+          pat && !pat.blockedByTrap && patDir !== 'WAIT'
+            ? Math.max(data.analysis.confidenceScore, pat.confidence)
+            : data.analysis.confidenceScore;
+
+        const mergedConfirmations = Array.from(
+          new Set([
+            ...(pat?.reasons ?? []),
+            ...(data.analysis.confirmingStrategies ?? []),
+          ])
+        ).slice(0, 6);
+
+        const setupType = pat?.setupType && pat.setupType !== 'NEUTRAL'
+          ? pat.setupType
+          : data.analysis.setupType ?? 'OTC_QUANT';
+        const snrZone = pat?.snrZone ?? 'MID_RANGE';
+        const trendContext = pat?.trendContext ?? data.structure.trend;
+        const volatilityRegime = pat?.volatilityRegime ?? 'HEALTHY';
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const targetEntrySec = Math.floor(nowSec / 60) * 60 + 60;
+        const aiPlan = evaluateAiKnowledgePlan(aiKnowledgeRef.current, {
+          symbol: sym,
+          setupType,
+          snrZone,
+          trendContext,
+          volatilityRegime,
+          entryTimeSec: targetEntrySec,
+        });
+
+        const validSignalRelaxed =
+          data.analysis.validForSignal ||
+          Boolean(pat && !pat.blockedByTrap && patDir !== 'WAIT' && pat.confidence >= 74);
+
+        return {
+          cand: {
+            symbol: sym,
+            marketName: mName,
+            marketType: inferredType,
+            direction: resolvedDirection,
+            rawConfidence: baseConf,
+            payout,
+            validForSignal: validSignalRelaxed,
+            structureTrend: data.structure.trend,
+            trendLabel: data.structure.trendLabel,
+            structureBreak:
+              data.structure.lastBreak && data.structure.lastBreak !== 'NONE'
+                ? data.structure.lastBreak
+                : null,
+            confirmations: mergedConfirmations,
+            contradictions: data.analysis.contradictions ?? [],
+            rejectionReason: pat?.blockedByTrap
+              ? pat.trapWarnings[0] ?? 'OTC Trap avoided'
+              : data.analysis.rejectionReason ?? null,
+            price: latestPrice,
+            latestOpen: data.latestCandleOpen ?? null,
+            prevClose: data.previousCandleClose ?? null,
+            candleCount: data.candleCount ?? 0,
+            lastCandleTimeSec: data.analysis.lastCandleTime,
+            setupType,
+            snrZone,
+            candlePattern: pat?.candlePattern ?? data.analysis.indicators?.candlePatternName,
+            trendContext,
+            volatilityRegime,
+            sequenceMatched: pat?.sequenceMatched ?? false,
+            blockedByTrap: pat?.blockedByTrap ?? false,
+            trapWarnings: pat?.trapWarnings ?? [],
+            knowledgeScoreDelta: aiPlan.scoreDelta,
+            knowledgeAvoid: aiPlan.avoid,
+            knowledgeAvoidReason: aiPlan.avoidReason,
+            knowledgePlan: aiPlan.planSummary,
+          },
+        };
+      } catch {
+        return { cand: null, error: 'Network hiccup' };
+      }
+    },
+    []
+  );
+
+  // Real live prices & candle directions ONLY for user-selected markets
+  const refreshLiveSnapshots = useCallback(async () => {
+    if (bgSnapshotInFlightRef.current) return;
+    const targets = selectedSymbolsRef.current.slice(0, 8);
+    if (targets.length === 0) return;
+
+    bgSnapshotInFlightRef.current = true;
+    try {
+      const updates: Record<string, MarketScanCandidate> = {};
+      let idx = 0;
+      const runWorker = async () => {
+        while (idx < targets.length) {
+          const cur = targets[idx++];
+          const res = await scanSingleMarket(cur);
+          if (res.cand) updates[cur] = res.cand;
+        }
+      };
+      await Promise.allSettled([runWorker(), runWorker()]);
+      if (Object.keys(updates).length > 0) {
+        setScanResults((prev) => {
+          const next = { ...prev, ...updates };
+          scanResultsRef.current = next;
+          return next;
+        });
+      }
+    } finally {
+      bgSnapshotInFlightRef.current = false;
+    }
+  }, [scanSingleMarket]);
+
+  useEffect(() => {
+    if (aiRunning || selectedSymbols.length === 0) return;
+    void refreshLiveSnapshots();
+    const id = setInterval(() => void refreshLiveSnapshots(), 12_000);
+    return () => clearInterval(id);
+  }, [aiRunning, selectedSymbols.length, refreshLiveSnapshots]);
+
+  // Evict stale client chart caches not in selectedSymbols or focusedSymbol
+  useEffect(() => {
+    const keepSet = new Set(selectedSymbols);
+    if (focusedSymbol) keepSet.add(focusedSymbol);
+    for (const key of clientCandleCacheRef.current.keys()) {
+      const sym = key.split(':')[0];
+      if (!keepSet.has(sym)) {
+        clientCandleCacheRef.current.delete(key);
+      }
+    }
+  }, [selectedSymbols, focusedSymbol]);
+
+  // Fetch focused market candles cleanly without wiping existing cached bars (instant smooth switching)
+  const loadFocusedCandles = useCallback(
+    async (silent = false) => {
+      if (!focusedSymbol) {
+        setChartLoading(false);
+        return;
+      }
+      const chartKey = `${focusedSymbol}:${period}`;
+      const inferredType: PyQuotexMarketType = focusedSymbol.endsWith('_otc') ? 'OTC' : 'REAL';
+      const hasCached = clientCandleCacheRef.current.has(chartKey);
+      if (!silent && !hasCached) setChartLoading(true);
+      try {
+        const res = await fetch(
+          `/api/pyquotex/candles?symbol=${encodeURIComponent(focusedSymbol)}&marketType=${inferredType}&period=${period}&limit=240${hasCached ? '' : '&backfill=1'}`,
+          { cache: 'no-store' }
+        );
+        const data = (await res.json()) as {
+          ok?: boolean;
+          candles?: PyQuotexNormalizedCandle[];
+          structure?: MarketStructureAnalysis;
+          currentPrice?: number | null;
+          error?: string;
+        };
+        if (activeChartKeyRef.current !== chartKey) return;
+        const incomingCandles = Array.isArray(data.candles) ? data.candles : [];
+        if (!res.ok || incomingCandles.length === 0) {
+          if (!silent && !hasCached) {
+            setCandles([]);
+            setChartStructure(null);
+            setChartError(data.error ?? 'Live candle data unavailable.');
+          }
+          return;
+        }
+        setCandles((prev) => {
+          const next =
+            prev.length === 0
+              ? incomingCandles
+              : mergePyQuotexCandles(prev, incomingCandles, period, {
+                  nowSec: Math.floor(Date.now() / 1000),
+                  limit: 260,
+                });
+          clientCandleCacheRef.current.set(chartKey, {
+            candles: next,
+            structure: data.structure ?? null,
+            fetchedAtMs: Date.now(),
+          });
+          return next;
+        });
+        setChartStructure(data.structure ?? null);
+        setChartError(data.ok ? null : data.error ?? null);
+        const fallbackPrice =
+          typeof data.currentPrice === 'number' && Number.isFinite(data.currentPrice)
+            ? data.currentPrice
+            : incomingCandles[incomingCandles.length - 1]?.close ?? null;
+        if (typeof fallbackPrice === 'number' && Number.isFinite(fallbackPrice)) {
+          if (prevPriceRef.current !== null && fallbackPrice !== prevPriceRef.current) {
+            setPriceTickDir(fallbackPrice > prevPriceRef.current ? 'UP' : 'DOWN');
+          }
+          prevPriceRef.current = fallbackPrice;
+          setLivePrice(fallbackPrice);
+        }
+      } catch {
+        if (!silent && !hasCached) setChartError('Unable to reach PyQuotex candle feed.');
+      } finally {
+        if (!silent) setChartLoading(false);
+      }
+    },
+    [focusedSymbol, period]
+  );
+
+  useEffect(() => {
+    const chartKey = focusedSymbol ? `${focusedSymbol}:${period}` : '';
+    activeChartKeyRef.current = chartKey;
+    prevPriceRef.current = null;
+    setPriceTickDir('FLAT');
+
+    if (!focusedSymbol) {
+      setCandles([]);
+      setLivePrice(null);
+      setChartStructure(null);
+      setChartError(null);
+      setChartLoading(false);
+      return;
+    }
+
+    const cached = clientCandleCacheRef.current.get(chartKey);
+    if (cached && cached.candles.length > 0) {
+      // Serve immediately with zero flash/lag while silently refreshing live updates
+      setCandles(cached.candles);
+      setChartStructure(cached.structure);
+      const lastClose = cached.candles[cached.candles.length - 1]?.close ?? null;
+      setLivePrice(lastClose);
+      prevPriceRef.current = lastClose;
+      setChartError(null);
+      setChartLoading(false);
+    } else {
+      setLivePrice(null);
+      setCandles([]);
+    }
+
+    void loadFocusedCandles(Boolean(cached));
+    const id = setInterval(() => void loadFocusedCandles(true), 8_000);
+    return () => clearInterval(id);
+  }, [focusedSymbol, period, loadFocusedCandles]);
+
+  // Apply real live 1s tick cleanly
+  const applyTickToChart = useCallback(
+    (priceVal: number, rawTimestamp?: number | null) => {
+      if (!Number.isFinite(priceVal) || priceVal <= 0) return;
+      const rawTs = typeof rawTimestamp === 'number' && Number.isFinite(rawTimestamp) ? rawTimestamp : Date.now();
+      const tsMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+      if (prevPriceRef.current !== null && priceVal !== prevPriceRef.current) {
+        setPriceTickDir(priceVal > prevPriceRef.current ? 'UP' : 'DOWN');
+      }
+      prevPriceRef.current = priceVal;
+      setLivePrice(priceVal);
+      setCandles((prev) => (prev.length > 0 ? applyLivePriceTick(prev, priceVal, tsMs, period) : prev));
+    },
+    [period]
+  );
+
+  // 1-second live price ticker (only while a market is focused)
+  useEffect(() => {
+    if (!focusedSymbol || !status?.connected) return;
+    const chartKey = `${focusedSymbol}:${period}`;
+    const inferredType: PyQuotexMarketType = focusedSymbol.endsWith('_otc') ? 'OTC' : 'REAL';
+    let cancelled = false;
+
+    const tick = async () => {
+      if (priceInFlightRef.current || cancelled) return;
+      priceInFlightRef.current = true;
+      try {
+        const res = await fetch(
+          `/api/pyquotex/price?symbol=${encodeURIComponent(focusedSymbol)}&marketType=${inferredType}&period=${period}`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok || cancelled || activeChartKeyRef.current !== chartKey) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          price?: number | null;
+          currentPrice?: number | null;
+          receivedAtTimestamp?: number;
+        };
+        const p =
+          typeof data.price === 'number' && Number.isFinite(data.price)
+            ? data.price
+            : typeof data.currentPrice === 'number' && Number.isFinite(data.currentPrice)
+            ? data.currentPrice
+            : null;
+        if (!data.ok || p === null || cancelled || activeChartKeyRef.current !== chartKey) return;
+        applyTickToChart(p, data.receivedAtTimestamp ?? Date.now());
+      } catch {
+        // Ignore transient 1s tick miss
+      } finally {
+        priceInFlightRef.current = false;
+      }
+    };
+
+    void tick();
+    const id = setInterval(() => void tick(), 1000);
+    return () => {
+      cancelled = true;
+      priceInFlightRef.current = false;
+      clearInterval(id);
+    };
+  }, [focusedSymbol, period, status?.connected, applyTickToChart]);
+
+  // Real-time WebSocket stream for 1-second live candle movement
+  useEffect(() => {
+    if (!focusedSymbol || !status?.connected) return;
+    const chartKey = `${focusedSymbol}:${period}`;
+    const inferredType: PyQuotexMarketType = focusedSymbol.endsWith('_otc') ? 'OTC' : 'REAL';
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let ws: WebSocket | null = null;
+    let delayMs = 2000;
+
+    const connect = () => {
+      if (cancelled) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = `${proto}//${window.location.host}/ws/pyquotex/market?symbol=${encodeURIComponent(
+        focusedSymbol
+      )}&marketType=${inferredType}&period=${period}`;
+      ws = new WebSocket(url);
+
+      ws.onopen = () => {
+        if (!cancelled) delayMs = 2000;
+      };
+      ws.onmessage = (ev) => {
+        if (cancelled || activeChartKeyRef.current !== chartKey) return;
+        try {
+          const msg = JSON.parse(String(ev.data)) as {
+            type?: string;
+            currentPrice?: number | null;
+            price?: number | null;
+            latestCandle?: PyQuotexNormalizedCandle | null;
+            receivedAtTimestamp?: number;
+          };
+          if (msg.type !== 'market_update') return;
+          const tsMs = msg.receivedAtTimestamp ?? Date.now();
+          const p =
+            typeof msg.currentPrice === 'number' && Number.isFinite(msg.currentPrice)
+              ? msg.currentPrice
+              : typeof msg.price === 'number' && Number.isFinite(msg.price)
+              ? msg.price
+              : null;
+          if (p !== null) {
+            applyTickToChart(p, tsMs);
+          }
+          if (msg.latestCandle) {
+            setCandles((prev) =>
+              mergePyQuotexCandles(prev, [msg.latestCandle!], period, {
+                nowSec: Math.floor((tsMs < 1e12 ? tsMs * 1000 : tsMs) / 1000),
+                limit: 260,
+              })
+            );
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+      ws.onclose = (ev) => {
+        if (cancelled || ev.code === 1008 || ev.code === 1003) return;
+        retryTimer = setTimeout(connect, delayMs);
+        delayMs = Math.min(Math.floor(delayMs * 1.5), 20_000);
+      };
+    };
+
+    connect();
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (ws) ws.close();
+    };
+  }, [focusedSymbol, period, status?.connected, applyTickToChart]);
+
+  // Persist a signal locally + into Firebase Firestore account + trigger self-learning AI Knowledge on settlement
+  const persistSignal = useCallback(
+    async (sig: SavedOtcSignal) => {
+      setSignals((prev) => {
+        const next = [sig, ...prev.filter((item) => item.id !== sig.id)].slice(0, 200);
+        writeLocalSignalCache(user.uid, next);
+        return next;
+      });
+      if (sig.finalOutcome !== 'PENDING') {
+        const updatedKnowledge = learnFromSettledSignal(aiKnowledgeRef.current, sig);
+        aiKnowledgeRef.current = updatedKnowledge;
+        setAiKnowledge(updatedKnowledge);
+        void saveAiKnowledgeToCloud(user.uid, updatedKnowledge);
+      }
+      const res = await saveUserSignalToCloud(user.uid, sig);
+      setSyncState(res.syncState);
+      if (res.error) setSyncError(res.error);
+    },
+    [user.uid]
+  );
+
+  // Fast 1-second settlement check: fetches fresh closed candle right after expiry (+1s..+3s)
+  useEffect(() => {
+    if (!status?.connected) return;
+    let cancelled = false;
+
+    const triggerResultBanner = (settled: SavedOtcSignal) => {
+      if (recentResultTimerRef.current) clearTimeout(recentResultTimerRef.current);
+      setRecentSettledSignal(settled);
+      const holdUntil = Date.now() + 2500;
+      resultResumeAtMsRef.current = holdUntil;
+      setResultResumeAtMs(holdUntil);
+      recentResultTimerRef.current = setTimeout(() => {
+        setRecentSettledSignal((cur) => (cur?.id === settled.id ? null : cur));
+      }, 7000);
+    };
+
+    const checkPending = async () => {
+      if (settleInFlightRef.current || cancelled) return;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const pending = signalsRef.current.filter(
+        (s) => s.finalOutcome === 'PENDING' && nowSec >= s.expiryTimeSec + 1
+      );
+      if (pending.length === 0) return;
+
+      settleInFlightRef.current = true;
+      try {
+        const bySym = new Map<string, SavedOtcSignal[]>();
+        for (const sig of pending) {
+          const list = bySym.get(sig.symbol) ?? [];
+          list.push(sig);
+          bySym.set(sig.symbol, list);
+        }
+
+        for (const [sym, list] of bySym) {
+          if (cancelled) break;
+          const mType = list[0].marketType;
+          try {
+            let fetchedCandles: PyQuotexNormalizedCandle[] = [];
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 4500);
+            const res = await fetch(
+              `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${mType}&period=60&limit=20&fresh=1`,
+              { cache: 'no-store', signal: controller.signal }
+            )
+              .catch(() => null)
+              .finally(() => clearTimeout(timer));
+            if (res && res.ok) {
+              const data = (await res.json()) as { ok?: boolean; candles?: PyQuotexNormalizedCandle[] };
+              if (data.ok && Array.isArray(data.candles)) {
+                fetchedCandles = data.candles;
+              }
+            }
+
+            const postCandleSec = Math.floor(Date.now() / 1000);
+            let mergedBars =
+              sym === focusedSymbolRef.current && candlesRef.current.length > 0
+                ? mergePyQuotexCandles(fetchedCandles, candlesRef.current, 60, { nowSec: postCandleSec, limit: 120 })
+                : fetchedCandles;
+
+            // If upstream candle fetch timed out/returned empty OR lagged >=3s after expiry, fetch real live price from /api/pyquotex/price
+            const needsPriceFallback = list.some((sig) => {
+              const waitingForMtg =
+                sig.directOutcome === 'LOSS' && sig.mtgEnabled && sig.mtgOutcome === 'PENDING';
+              const targetEntry = waitingForMtg ? sig.mtgTimeSec : sig.entryTimeSec;
+              const targetClose = targetEntry + 60;
+              const hasEntryBar = mergedBars.some((b) => Math.floor(b.time / 60) * 60 === Math.floor(targetEntry / 60) * 60);
+              return (!hasEntryBar || fetchedCandles.length === 0) && postCandleSec >= targetClose + 3;
+            });
+
+            if (needsPriceFallback) {
+              const pController = new AbortController();
+              const pTimer = setTimeout(() => pController.abort(), 4000);
+              const pRes = await fetch(
+                `/api/pyquotex/price?symbol=${encodeURIComponent(sym)}&marketType=${mType}&period=60`,
+                { cache: 'no-store', signal: pController.signal }
+              )
+                .catch(() => null)
+                .finally(() => clearTimeout(pTimer));
+              if (pRes && pRes.ok) {
+                const pJson = (await pRes.json().catch(() => null)) as {
+                  ok?: boolean;
+                  price?: number | null;
+                  currentPrice?: number | null;
+                } | null;
+                const liveP =
+                  pJson && typeof pJson.price === 'number' && pJson.price > 0
+                    ? pJson.price
+                    : pJson && typeof pJson.currentPrice === 'number' && pJson.currentPrice > 0
+                    ? pJson.currentPrice
+                    : null;
+                if (pJson?.ok && liveP !== null) {
+                  const postPriceSec = Math.floor(Date.now() / 1000);
+                  const synthBars: PyQuotexNormalizedCandle[] = [];
+                  for (const sig of list) {
+                    const waitingForMtg =
+                      sig.directOutcome === 'LOSS' && sig.mtgEnabled && sig.mtgOutcome === 'PENDING';
+                    const barTime = waitingForMtg ? sig.mtgTimeSec : sig.entryTimeSec;
+                    const openP = waitingForMtg ? (sig.exitPrice ?? sig.entryPrice) : sig.entryPrice;
+                    if (
+                      postPriceSec >= barTime + 63 &&
+                      !mergedBars.some((b) => Math.floor(b.time / 60) * 60 === Math.floor(barTime / 60) * 60)
+                    ) {
+                      synthBars.push({
+                        time: barTime,
+                        candleStartTimestamp: barTime,
+                        period: 60,
+                        open: openP,
+                        high: Math.max(openP, liveP),
+                        low: Math.min(openP, liveP),
+                        close: liveP,
+                        latestPrice: liveP,
+                        volume: null,
+                        complete: true,
+                        sourceTimestamp: postPriceSec,
+                        receivedAtTimestamp: postPriceSec * 1000,
+                      });
+                    }
+                  }
+                  if (synthBars.length > 0) {
+                    mergedBars = mergePyQuotexCandles(mergedBars, synthBars, 60, { nowSec: postPriceSec, limit: 120 });
+                  }
+                }
+              }
+            }
+
+            if (mergedBars.length === 0) continue;
+
+            const evalNowSec = Math.floor(Date.now() / 1000);
+            for (const sig of list) {
+              // Ensure direct or MTG candle has genuinely closed (either newer minute opened OR +3s grace elapsed)
+              const waitingForMtg =
+                sig.directOutcome === 'LOSS' && sig.mtgEnabled && sig.mtgOutcome === 'PENDING';
+              const targetCloseSec = waitingForMtg ? sig.mtgTimeSec + 60 : sig.expiryTimeSec;
+              const hasPostCloseBar = mergedBars.some((b) => Math.floor(b.time) >= targetCloseSec);
+              if (!hasPostCloseBar && evalNowSec < targetCloseSec + 3) {
+                continue;
+              }
+
+              let settled = settleOtcSignal(sig, mergedBars, evalNowSec);
+
+              // Prevent ancient orphaned PENDING signals from a dead prior day whose history fell out of feed
+              if (
+                settled.finalOutcome === 'PENDING' &&
+                nowSec - sig.expiryTimeSec > 1200 &&
+                mergedBars.length > 0 &&
+                mergedBars[0].time > sig.entryTimeSec + 120
+              ) {
+                settled = {
+                  ...sig,
+                  exitPrice: sig.entryPrice,
+                  directOutcome: 'DRAW',
+                  mtgOutcome: 'NOT_NEEDED',
+                  finalOutcome: 'DRAW',
+                  netPnl: 0,
+                  settledAtMs: nowSec * 1000,
+                };
+              }
+
+              if (hasSignalSettledStateChanged(sig, settled)) {
+                await persistSignal(settled);
+                if (settled.finalOutcome !== 'PENDING') {
+                  triggerResultBanner(settled);
+                }
+              }
+            }
+          } catch {
+            // Retry next 1s tick
+          }
+        }
+      } finally {
+        settleInFlightRef.current = false;
+      }
+    };
+
+    void checkPending();
+    const id = setInterval(() => void checkPending(), 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [status?.connected, persistSignal]);
+
+  // Ai auto Signal parallel scanner + strictly separated 3-mode scheduler (pauses completely during any active signal/MTG)
+  useEffect(() => {
+    if (!aiRunning) {
+      return;
+    }
+
+    const token = ++aiRunTokenRef.current;
+    const MAX_PARALLEL_SCANS = 2;
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    let lastBatchReady = 0;
+    let lastBatchError: string | null = null;
+
+    const evaluateAndMaybePublish = async (targets: string[]) => {
+      if (aiRunTokenRef.current !== token || publishLockRef.current || targets.length === 0) return;
+      const now = Date.now();
+      const activeStart = sessionStartRef.current ?? now;
+      const modeNow = signalModeRef.current;
+      const win = computeWallClockTenMinWindow(now, activeStart);
+
+      if (win.blockId !== lastBlockIdRef.current) {
+        lastBlockIdRef.current = win.blockId;
+        previouslyEliminatedRef.current = [];
+      }
+
+      const signalsInCurrentBlock = signalsRef.current.filter(
+        (s) => s.createdAtMs >= win.blockStartMs && s.createdAtMs < win.blockEndMs
+      ).length;
+      const activePendingObj = signalsRef.current.find((s) => s.finalOutcome === 'PENDING') ?? null;
+      const hasActivePendingSignal = Boolean(activePendingObj);
+      const resultCooldownActive =
+        !hasActivePendingSignal &&
+        typeof resultResumeAtMsRef.current === 'number' &&
+        now < resultResumeAtMsRef.current;
+      const hasSignalForTargetMinute = signalsRef.current.some(
+        (s) => s.entryTimeSec === win.targetEntryTimeSec && s.createdAtMs >= activeStart
+      );
+      const existingSignalKeys = new Set(signalsRef.current.map((s) => `${s.symbol}:${s.entryTimeSec}`));
+
+      const poolCandidates = targets
+        .map((s) => scanResultsRef.current[s])
+        .filter((x): x is MarketScanCandidate => Boolean(x));
+
+      const decision = evaluateWallClockScheduler({
+        nowMs: now,
+        selectedSymbols: targets,
+        candidates: poolCandidates,
+        previouslyEliminated: previouslyEliminatedRef.current,
+        signalsInCurrentBlock,
+        hasActivePendingSignal,
+        resultCooldownActive,
+        hasSignalForTargetMinute,
+        existingSignalKeys,
+        sessionStartMs: activeStart,
+        signalMode: modeNow,
+      });
+
+      // Freeze funnel updates while a signal is active or result banner is confirming
+      if (!hasActivePendingSignal && !resultCooldownActive) {
+        if (decision.funnel) {
+          funnelStatusRef.current = decision.funnel;
+          setFunnelStatus(decision.funnel);
+          previouslyEliminatedRef.current = decision.funnel.eliminated.map((e) => e.symbol);
+        } else {
+          funnelStatusRef.current = null;
+          setFunnelStatus(null);
+        }
+      }
+
+      if (
+        !hasActivePendingSignal &&
+        !resultCooldownActive &&
+        (decision.action === 'PUBLISH_FUNNEL_10M' ||
+          decision.action === 'PUBLISH_EVERY_1M' ||
+          decision.action === 'PUBLISH_AUTO_AI') &&
+        decision.candidate
+      ) {
+        publishLockRef.current = true;
+        try {
+          const recMode: SavedOtcSignal['mode'] =
+            decision.action === 'PUBLISH_FUNNEL_10M'
+              ? 'FUNNEL_10M'
+              : decision.action === 'PUBLISH_EVERY_1M'
+              ? 'EVERY_1M'
+              : 'AUTO_AI';
+          const newSignal = createOtcSignalRecord(
+            decision.candidate,
+            recMode,
+            decision.entryTimeSec,
+            mtgEnabledRef.current,
+            now
+          );
+          setRecentSettledSignal(null);
+          resultResumeAtMsRef.current = null;
+          setResultResumeAtMs(null);
+          setScanNote(
+            languageRef.current === 'bn'
+              ? `${newSignal.marketName} সিগন্যাল চলমান · রেজাল্ট না আসা পর্যন্ত অ্যানালাইসিস বন্ধ`
+              : `Signal active (${newSignal.marketName}) · AI analysis paused until result`
+          );
+          signalsRef.current = [newSignal, ...signalsRef.current.filter((item) => item.id !== newSignal.id)];
+          await persistSignal(newSignal);
+        } finally {
+          publishLockRef.current = false;
+        }
+      } else if (hasActivePendingSignal && activePendingObj) {
+        setScanNote(
+          languageRef.current === 'bn'
+            ? `${activePendingObj.marketName} সিগন্যাল চলমান · রেজাল্ট না আসা পর্যন্ত অ্যানালাইসিস বন্ধ`
+            : `Signal active (${activePendingObj.marketName}) · Analysis paused until result settles...`
+        );
+      } else if (resultCooldownActive) {
+        setScanNote(
+          languageRef.current === 'bn'
+            ? 'রেজাল্ট এসেছে · পরবর্তী সিগন্যালের জন্য অ্যানালাইসিস শুরু হচ্ছে...'
+            : 'Result settled · Resuming AI analysis for next signal...'
+        );
+      } else if (poolCandidates.length === 0) {
+        setScanNote(
+          lastBatchError
+            ? `Waiting for live candle feed (${lastBatchError})`
+            : `Analyzing ${targets.length} selected markets together...`
+        );
+      } else {
+        setScanNote(
+          lastBatchReady > 0
+            ? `${decision.reason} (${lastBatchReady}/${targets.length})`
+            : decision.reason
+        );
+      }
+    };
+
+    const preEntryTimer = setInterval(() => {
+      void evaluateAndMaybePublish(selectedSymbolsRef.current);
+    }, 600);
+
+    const runLoop = async () => {
+      while (aiRunTokenRef.current === token) {
+        const targets = selectedSymbolsRef.current.slice();
+        if (targets.length === 0) {
+          setScanNote('Select at least 1 market (≥77% payout) in Signals to begin.');
+          await sleep(1200);
+          continue;
+        }
+
+        // Strict pause while active signal, MTG step, or 2.5s post-result display is active
+        if (isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)) {
+          await evaluateAndMaybePublish(targets);
+          await sleep(800);
+          continue;
+        }
+
+        // In 10m funnel Phase 2/3, only scan surviving markets to reduce latency & Render load!
+        const liveFunnel = funnelStatusRef.current;
+        const scanTargets =
+          signalModeRef.current === '10m_funnel' && liveFunnel && liveFunnel.survivingSymbols.length > 0
+            ? liveFunnel.survivingSymbols.filter((s) => targets.includes(s))
+            : targets;
+
+        const batchResults: Record<string, MarketScanCandidate> = {};
+        let batchErr: string | null = null;
+        let cursor = 0;
+        const workerCount = Math.min(MAX_PARALLEL_SCANS, Math.max(1, scanTargets.length));
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (
+            aiRunTokenRef.current === token &&
+            !isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)
+          ) {
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= scanTargets.length) break;
+            const sym = scanTargets[idx];
+            const res = await scanSingleMarket(sym);
+            if (
+              aiRunTokenRef.current !== token ||
+              isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)
+            ) {
+              break;
+            }
+            if (res.cand) {
+              batchResults[sym] = res.cand;
+            } else if (res.error && !batchErr) {
+              batchErr = res.error;
+            }
+          }
+        });
+
+        await Promise.allSettled(workers);
+        if (aiRunTokenRef.current !== token) break;
+
+        if (isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)) {
+          await evaluateAndMaybePublish(targets);
+          await sleep(800);
+          continue;
+        }
+
+        lastBatchReady = Object.keys(batchResults).length;
+        lastBatchError = lastBatchReady === 0 ? batchErr : null;
+
+        if (lastBatchReady > 0) {
+          setScanResults((prev) => {
+            const next = { ...prev, ...batchResults };
+            scanResultsRef.current = next;
+            return next;
+          });
+        }
+
+        await evaluateAndMaybePublish(targets);
+
+        const secNow = new Date().getSeconds();
+        await sleep(secNow >= 48 && secNow <= 58 ? 800 : 2500);
+      }
+    };
+
+    void runLoop();
+    return () => {
+      aiRunTokenRef.current += 1;
+      clearInterval(preEntryTimer);
+    };
+  }, [aiRunning, persistSignal, scanSingleMarket]);
+
+  const toggleMarketSelected = (symbol: string) => {
+    const info = marketBySymbol.get(symbol);
+    if (info && (!info.isOpen || (info.payout1m !== null && info.payout1m < MIN_PAYOUT_THRESHOLD))) {
+      return;
+    }
+    setSelectedSymbols((prev) => {
+      const next = prev.includes(symbol) ? prev.filter((s) => s !== symbol) : [...prev, symbol];
+      if (next.length > 0 && !focusedSymbol) {
+        setFocusedSymbol(next[0]);
+      }
+      return next;
+    });
+  };
+
+  const handleSetSelectedSymbols = (syms: string[]) => {
+    const pool = [...otcMarkets, ...realMarkets];
+    const { kept } =
+      pool.length > 0 ? filterMarketsByMinPayout(syms, pool, MIN_PAYOUT_THRESHOLD) : { kept: syms };
+    setSelectedSymbols(kept);
+    if (kept.length > 0 && !focusedSymbol) {
+      setFocusedSymbol(kept[0]);
+    }
+  };
+
+  const selectPairForChart = (symbol: string, jumpToSignals = false) => {
+    setFocusedSymbol(symbol);
+    if (jumpToSignals) {
+      setActiveTab('signals');
+    }
+  };
+
+  const handleToggleAiAuto = () => {
+    if (!aiRunning) {
+      if (selectedSymbols.length === 0) {
+        setScanNote('Select at least 1 market (≥77% payout) first.');
+        return;
+      }
+      const start = Date.now();
+      sessionStartRef.current = start;
+      lastBlockIdRef.current = 0;
+      previouslyEliminatedRef.current = [];
+      funnelStatusRef.current = null;
+      setFunnelStatus(null);
+      setSessionStartMs(start);
+      setNowMs(start);
+      setScanNote(`Analyzing all ${selectedSymbols.length} selected markets together...`);
+      setAiRunning(true);
+    } else {
+      aiRunTokenRef.current += 1;
+      sessionStartRef.current = null;
+      lastBlockIdRef.current = -1;
+      previouslyEliminatedRef.current = [];
+      funnelStatusRef.current = null;
+      setFunnelStatus(null);
+      setSessionStartMs(null);
+      setAiRunning(false);
+      setScanNote('Paused · Tap Start Ai auto Signal to reset from 00:00.');
+    }
+  };
+
+  const handleClearHistory = async () => {
+    const ids = signals.map((s) => s.id);
+    setSignals([]);
+    writeLocalSignalCache(user.uid, []);
+    await clearUserSignalsInCloud(user.uid, ids);
+  };
+
+  const perf = useMemo(() => summarizeAccountPerformance(signals), [signals]);
+  const activePendingSignal = useMemo(
+    () => signals.find((s) => s.finalOutcome === 'PENDING') ?? null,
+    [signals]
+  );
+  const activeSpotlightSignal = useMemo(
+    () => (activePendingSignal && !dismissedSignalIds[activePendingSignal.id] ? activePendingSignal : null),
+    [activePendingSignal, dismissedSignalIds]
+  );
+  const isAnalysisPaused = useMemo(
+    () => isSignalCyclePaused(signals, nowMs, resultResumeAtMs),
+    [signals, nowMs, resultResumeAtMs]
+  );
+
+  const isTimerActive = aiRunning && sessionStartMs !== null;
+  const clockWindow = useMemo(
+    () =>
+      isTimerActive
+        ? computeWallClockTenMinWindow(nowMs, sessionStartMs)
+        : null,
+    [isTimerActive, nowMs, sessionStartMs]
+  );
+  const blockSignalCount = useMemo(
+    () =>
+      clockWindow
+        ? signals.filter(
+            (s) => s.createdAtMs >= clockWindow.blockStartMs && s.createdAtMs < clockWindow.blockEndMs
+          ).length
+        : 0,
+    [signals, clockWindow]
+  );
+  const blockLabel = clockWindow
+    ? `${formatUtc6(Math.floor(clockWindow.blockStartMs / 1000)).slice(11, 16)}–${formatUtc6(
+        Math.floor(clockWindow.blockEndMs / 1000)
+      ).slice(11, 16)}`
+    : '00:00–10:00';
+  const remainingMs = clockWindow ? clockWindow.remainingMs : TEN_MIN_WINDOW_MS;
+  const progressPct = clockWindow
+    ? signalMode === '1m'
+      ? Math.min(100, ((clockWindow.secInMinute + 1) / 60) * 100)
+      : signalMode === 'auto_ai'
+      ? Math.min(100, ((clockWindow.secInMinute + 1) / 60) * 100)
+      : Math.min(100, (clockWindow.elapsedMs / TEN_MIN_WINDOW_MS) * 100)
+    : 0;
+
+  const copy = useMemo(() => getAppCopy(language), [language]);
+
+  const sharedCtx: SharedViewContext = {
+    user,
+    copy,
+    language,
+    onChangeLanguage: setLanguage,
+    activeTab,
+    onChangeTab: setActiveTab,
+    onOpenConsole,
+    status,
+    nowMs,
+    marketType,
+    onChangeMarketType: setMarketType,
+    otcMarkets,
+    realMarkets,
+    selectedSymbols,
+    focusedSymbol,
+    onSelectPairForChart: selectPairForChart,
+    onToggleMarketSelected: toggleMarketSelected,
+    onSetSelectedSymbols: handleSetSelectedSymbols,
+    searchQuery,
+    onChangeSearchQuery: setSearchQuery,
+    period,
+    onChangePeriod: setPeriod,
+    candles,
+    chartLoading,
+    chartError,
+    livePrice,
+    priceTickDir,
+    chartStructure,
+    onReloadChart: () => void loadFocusedCandles(false),
+    aiRunning,
+    onToggleAiAuto: handleToggleAiAuto,
+    signalMode,
+    onChangeSignalMode: setSignalMode,
+    mtgEnabled,
+    onToggleMtg: () => setMtgEnabled((v) => !v),
+    scanResults,
+    scanNote,
+    clockWindow,
+    funnelStatus,
+    aiKnowledge,
+    blockSignalCount,
+    blockLabel,
+    remainingMs,
+    progressPct,
+    signals,
+    perf,
+    activeSpotlightSignal,
+    activePendingSignal,
+    recentSettledSignal,
+    isAnalysisPaused,
+    onDismissSpotlight: (id) => setDismissedSignalIds((prev) => ({ ...prev, [id]: true })),
+    onDismissRecentResult: () => setRecentSettledSignal(null),
+    syncState,
+    syncError,
+    onRetrySync: () => setSyncRetryKey((k) => k + 1),
+    onClearHistory: () => void handleClearHistory(),
+    onRefreshSnapshots: () => void refreshLiveSnapshots(),
+  };
+
+  return (
+    <div className="min-h-screen bg-[#050912] bg-[radial-gradient(ellipse_at_top,_rgba(22,199,132,0.08),_transparent_48%)] text-slate-100 pb-20">
+      <main className="max-w-6xl mx-auto px-3 sm:px-6 pb-6">
+        {activeTab === 'dashboard' && <DashboardView ctx={sharedCtx} />}
+        {activeTab === 'signals' && (
+          <SignalsView ctx={sharedCtx} isVisible={isVisible && activeTab === 'signals'} />
+        )}
+        {activeTab === 'history' && <HistoryView ctx={sharedCtx} />}
+        {activeTab === 'profile' && <ProfileView ctx={sharedCtx} />}
+      </main>
+
+      <BottomNav
+        activeTab={activeTab}
+        onChangeTab={setActiveTab}
+        copy={copy}
+        hasActiveSignal={Boolean(activeSpotlightSignal)}
+      />
+    </div>
+  );
+}

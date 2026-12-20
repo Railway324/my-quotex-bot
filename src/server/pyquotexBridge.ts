@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import type { IncomingMessage, Server as HttpServer } from 'http';
 import type { Duplex } from 'stream';
 import type { Express, Request, Response } from 'express';
@@ -11,11 +13,28 @@ import {
   normalizePyQuotexCandles,
   toEngineCandlesFromPyQuotex,
   toPyQuotexSymbolInfo,
+  validatePyQuotexDataset,
   validatePyQuotexSymbolAndCategory,
 } from '../engine/pyquotex.ts';
+import {
+  type EngineAnalysisSummary,
+  analyzeMarketStructure,
+  evaluatePyQuotexSignal,
+  mergePyQuotexCandles,
+} from '../engine/pyquotexStructure.ts';
+import type { PyQuotexMarketItem } from '../engine/pyquotex.ts';
+import { registerPyQuotexSniper } from './pyquotexSniper.ts';
+import { registerOtcQuantRoutes } from './otcQuantRoutes.ts';
 import { analyzeOtcMarket } from '../engine/strategies.ts';
+import { evaluateEnhancedOtcConfluence } from '../engine/otcCandlePatterns.ts';
 
-const REQUEST_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 12_000;
+const HISTORY_TIMEOUT_MS = 15_000;
+const MERGED_CACHE_TTL_MS = 10_000;
+const STALE_FALLBACK_MAX_MS = 180_000;
+const BACKFILL_COOLDOWN_MS = 20_000;
+const MAX_UPSTREAM_CANDLE_CONCURRENCY = 2;
+const CANDLE_CACHE_FILE = path.resolve(process.cwd(), 'data', 'pyquotex-candle-cache.json');
 
 interface BridgeConfig {
   enabled: boolean;
@@ -44,11 +63,11 @@ function toWsBaseUrl(httpBaseUrl: string): string {
 function isSameOrigin(req: Request): boolean {
   const origin = req.headers.origin;
   if (!origin) return true; // Non-browser/same-origin curl
-  const host = req.headers.host;
-  if (!host) return false;
   try {
-    const parsed = new URL(origin);
-    return parsed.host === host;
+    const originHost = new URL(origin).host.toLowerCase();
+    const directHost = String(req.headers.host ?? '').split(',')[0].trim().toLowerCase();
+    const forwardedHost = String(req.headers['x-forwarded-host'] ?? '').split(',')[0].trim().toLowerCase();
+    return Boolean(originHost) && (originHost === directHost || (Boolean(forwardedHost) && originHost === forwardedHost));
   } catch {
     return false;
   }
@@ -103,9 +122,278 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     return headers;
   };
 
+  // Ephemeral in-session candle cache only (wiped cleanly on exit; never reloads stale startup candles)
+  const historyCache = new Map<
+    string,
+    {
+      fetchedAtMs: number;
+      updatedAtMs: number;
+      lastBackfillAttemptMs: number;
+      candles: ReturnType<typeof normalizePyQuotexCandles>;
+      lastData: Record<string, unknown>;
+    }
+  >();
+
+  try {
+    if (fs.existsSync(CANDLE_CACHE_FILE)) {
+      fs.unlinkSync(CANDLE_CACHE_FILE);
+    }
+  } catch {
+    // Ignore stale file cleanup error
+  }
+
+  const clearSessionCandles = (): number => {
+    const cleared = historyCache.size;
+    historyCache.clear();
+    try {
+      if (fs.existsSync(CANDLE_CACHE_FILE)) {
+        fs.unlinkSync(CANDLE_CACHE_FILE);
+      }
+    } catch {
+      // Ignore cleanup error
+    }
+    return cleared;
+  };
+
+  let backfillInFlight = false;
+  const inFlightMerged = new Map<
+    string,
+    Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }>
+  >();
+
+  // Global semaphore so the single Python PyQuotex WebSocket is never flooded
+  let activeCandleFetches = 0;
+  const candleWaitQueue: Array<() => void> = [];
+  const acquireCandleSlot = async (): Promise<void> => {
+    if (activeCandleFetches < MAX_UPSTREAM_CANDLE_CONCURRENCY) {
+      activeCandleFetches += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => candleWaitQueue.push(resolve));
+    activeCandleFetches += 1;
+  };
+  const releaseCandleSlot = (): void => {
+    activeCandleFetches = Math.max(0, activeCandleFetches - 1);
+    const next = candleWaitQueue.shift();
+    if (next) next();
+  };
+
+  function buildMergedPayload(
+    symbol: string,
+    marketType: PyQuotexMarketType,
+    period: number,
+    merged: ReturnType<typeof normalizePyQuotexCandles>,
+    primaryData: Record<string, unknown>,
+    recvMs: number,
+    recentLen: number
+  ) {
+    const nowSec = Math.floor(recvMs / 1000);
+    const upstreamValidation = primaryData.validation as
+      | { checks?: Record<string, unknown> }
+      | undefined;
+    const realtimeActive = Boolean(upstreamValidation?.checks?.realtimeUpdatesArriving ?? primaryData.ok);
+    const validation = validatePyQuotexDataset({
+      symbol,
+      marketType,
+      period,
+      candles: merged,
+      connectionActive: Boolean(primaryData.ok),
+      realtimeActive,
+      lastRealtimeAtMs: recvMs,
+      nowSec,
+    });
+    const latest = merged.length > 0 ? merged[merged.length - 1] : null;
+    const structure = analyzeMarketStructure(merged, { swingSpan: 2 });
+    return {
+      ok: true as const,
+      status: 200,
+      data: {
+        ...primaryData,
+        ok: Boolean(primaryData.ok) && merged.length > 0,
+        symbol,
+        marketType,
+        period,
+        currentPrice: latest ? latest.close : (primaryData.currentPrice ?? null),
+        latestCandle: latest,
+        candleCount: merged.length,
+        candles: merged,
+        validation,
+        structure,
+        receivedAtTimestamp: recvMs,
+        mergedHistory: merged.length > recentLen,
+      },
+    };
+  }
+
+  async function fetchMergedCandles(
+    symbol: string,
+    marketType: PyQuotexMarketType,
+    period: number,
+    requestedLimit: number,
+    options?: { allowBackfill?: boolean; forceFresh?: boolean }
+  ): Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
+    const cacheKey = `${symbol}:${marketType}:${period}`;
+    const nowMs = Date.now();
+    const cached = historyCache.get(cacheKey);
+    const forceFresh = Boolean(options?.forceFresh);
+    const wantsBackfill =
+      Boolean(options?.allowBackfill) &&
+      (!cached || cached.candles.length < 40) &&
+      !backfillInFlight &&
+      (!cached || nowMs - cached.lastBackfillAttemptMs > BACKFILL_COOLDOWN_MS);
+
+    // 1. Serve fresh cached candles immediately (unless chart requested deep backfill or settlement requested fresh=1)
+    if (
+      !wantsBackfill &&
+      !forceFresh &&
+      cached &&
+      cached.candles.length >= Math.min(requestedLimit, 20) &&
+      nowMs - cached.updatedAtMs < MERGED_CACHE_TTL_MS
+    ) {
+      return buildMergedPayload(
+        symbol,
+        marketType,
+        period,
+        cached.candles.slice(-Math.max(requestedLimit, 1)),
+        cached.lastData,
+        cached.updatedAtMs,
+        cached.candles.length
+      );
+    }
+
+    // 2. Single-flight deduplication: share the exact in-flight upstream fetch
+    const existing = inFlightMerged.get(cacheKey);
+    if (existing && !wantsBackfill && !forceFresh) {
+      return existing;
+    }
+
+    const work = (async (): Promise<
+      { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }
+    > => {
+      await acquireCandleSlot();
+      let didAcquireBackfill = false;
+      try {
+        const curCached = historyCache.get(cacheKey);
+        const startMs = Date.now();
+        let deepBackfill = false;
+        if (
+          Boolean(options?.allowBackfill) &&
+          (!curCached || curCached.candles.length < 40) &&
+          !backfillInFlight &&
+          (!curCached || startMs - curCached.lastBackfillAttemptMs > BACKFILL_COOLDOWN_MS)
+        ) {
+          deepBackfill = true;
+          backfillInFlight = true;
+          didAcquireBackfill = true;
+        }
+
+        // Fast settlement checks (forceFresh) only need recent candles; chart backfill uses 240
+        const fetchLimit = forceFresh
+          ? Math.min(Math.max(requestedLimit, 15), 60)
+          : deepBackfill
+          ? 240
+          : !curCached || startMs - curCached.fetchedAtMs > 180_000 || curCached.candles.length < 100
+          ? 240
+          : 80;
+
+        const qs = new URLSearchParams({
+          symbol,
+          marketType,
+          period: String(period),
+          limit: String(fetchLimit),
+        });
+
+        let upstream: { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string };
+        let extraHistoryCandles: unknown[] = [];
+
+        if (deepBackfill) {
+          const histQs = new URLSearchParams({
+            symbol,
+            marketType,
+            period: String(period),
+            limit: '240',
+          });
+          // Prefer single deep /candles/history request (contains recent + backfilled history under one lock);
+          // if the remote service hasn't added /candles/history yet (404), fall back cleanly to /candles.
+          const histRes = await proxyJson(`/api/pyquotex/candles/history?${histQs.toString()}`, undefined, HISTORY_TIMEOUT_MS);
+          if (histRes.ok && Array.isArray(histRes.data.candles) && histRes.data.candles.length > 0) {
+            upstream = histRes;
+          } else {
+            upstream = await proxyJson(`/api/pyquotex/candles?${qs.toString()}`, undefined, REQUEST_TIMEOUT_MS);
+          }
+        } else {
+          upstream = await proxyJson(`/api/pyquotex/candles?${qs.toString()}`, undefined, REQUEST_TIMEOUT_MS);
+        }
+
+        if (!upstream.ok) {
+          // Safe fallback strictly to real recent cached bars (never for forceFresh settlement requests)
+          if (
+            !forceFresh &&
+            curCached &&
+            curCached.candles.length > 0 &&
+            Date.now() - curCached.updatedAtMs < STALE_FALLBACK_MAX_MS
+          ) {
+            return buildMergedPayload(
+              symbol,
+              marketType,
+              period,
+              curCached.candles.slice(-Math.max(requestedLimit, 1)),
+              { ...curCached.lastData, staleFallback: true },
+              curCached.updatedAtMs,
+              curCached.candles.length
+            );
+          }
+          return upstream;
+        }
+
+        const primaryRawList = Array.isArray(upstream.data.candles) ? upstream.data.candles : [];
+        const rawList = extraHistoryCandles.length > 0 ? [...extraHistoryCandles, ...primaryRawList] : primaryRawList;
+        const recvMs =
+          typeof upstream.data.receivedAtTimestamp === 'number'
+            ? upstream.data.receivedAtTimestamp
+            : Date.now();
+        const nowSec = Math.floor(recvMs / 1000);
+        const normalized = normalizePyQuotexCandles(rawList, period, { receivedAtMs: recvMs, nowSec });
+
+        const merged = mergePyQuotexCandles(curCached?.candles ?? [], normalized, period, {
+          nowSec,
+          limit: 360,
+        });
+
+        if (merged.length > 0) {
+          historyCache.set(cacheKey, {
+            fetchedAtMs: merged.length >= 40 ? Date.now() : (curCached?.fetchedAtMs ?? Date.now()),
+            updatedAtMs: Date.now(),
+            lastBackfillAttemptMs: deepBackfill ? Date.now() : (curCached?.lastBackfillAttemptMs ?? 0),
+            candles: merged,
+            lastData: upstream.data,
+          });
+        }
+
+        return buildMergedPayload(
+          symbol,
+          marketType,
+          period,
+          merged.slice(-Math.max(requestedLimit, 1)),
+          upstream.data,
+          recvMs,
+          normalized.length
+        );
+      } finally {
+        if (didAcquireBackfill) backfillInFlight = false;
+        releaseCandleSlot();
+        inFlightMerged.delete(cacheKey);
+      }
+    })();
+
+    inFlightMerged.set(cacheKey, work);
+    return work;
+  }
+
   async function proxyJson(
     pathWithQuery: string,
-    init?: RequestInit
+    init?: RequestInit,
+    timeoutMs: number = REQUEST_TIMEOUT_MS
   ): Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
     if (!config.serviceUrl) {
       return {
@@ -115,7 +403,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       };
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(`${config.serviceUrl}${pathWithQuery}`, {
         ...init,
@@ -400,13 +688,15 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       return;
     }
 
-    const qs = new URLSearchParams({
-      symbol: check.symbol,
-      marketType: check.marketType,
-      period: String(period),
-      limit: String(limit),
-    });
-    const upstream = await proxyJson(`/api/pyquotex/candles?${qs.toString()}`);
+    const allowBackfill = req.query.backfill === '1' || req.query.backfill === 'true';
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const upstream = await fetchMergedCandles(
+      check.symbol,
+      check.marketType,
+      period,
+      forceFresh ? Math.max(limit, 20) : Math.max(limit, 120),
+      { allowBackfill, forceFresh }
+    );
     if (!upstream.ok) {
       res.json({
         ok: false,
@@ -531,13 +821,13 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       return;
     }
 
-    const qs = new URLSearchParams({
-      symbol: check.symbol,
-      marketType: check.marketType,
-      period: '60',
-      limit: '120',
-    });
-    const upstream = await proxyJson(`/api/pyquotex/candles?${qs.toString()}`);
+    const period = parsePeriod(req.query.period);
+    const minConfidenceRaw = Number(req.query.minConfidence ?? 68);
+    const minConfidence = Number.isFinite(minConfidenceRaw)
+      ? Math.max(50, Math.min(95, Math.floor(minConfidenceRaw)))
+      : 68;
+
+    const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 320);
     if (!upstream.ok) {
       res.json({
         ok: false,
@@ -549,29 +839,45 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     }
 
     const rawCandles = Array.isArray(upstream.data.candles) ? upstream.data.candles : [];
-    const normalized = normalizePyQuotexCandles(rawCandles, 60);
+    const normalized = normalizePyQuotexCandles(rawCandles, period);
+    const recvMs =
+      typeof upstream.data.receivedAtTimestamp === 'number'
+        ? upstream.data.receivedAtTimestamp
+        : Date.now();
+    const nowSec = Math.floor(recvMs / 1000);
+    const structure = analyzeMarketStructure(normalized, { swingSpan: 2 });
+
+    const upstreamVal = upstream.data.validation as
+      | { checks?: Record<string, unknown> }
+      | undefined;
     const converted = toEngineCandlesFromPyQuotex({
       symbol: check.symbol,
       marketType: check.marketType,
-      period: 60,
+      period,
       candles: normalized,
       connectionActive: Boolean(upstream.data.ok),
-      realtimeActive: Boolean(
-        (upstream.data.validation as Record<string, unknown> | undefined)?.checks &&
-          ((upstream.data.validation as Record<string, Record<string, unknown>>).checks.realtimeUpdatesArriving)
-      ),
-      lastRealtimeAtMs:
-        typeof upstream.data.receivedAtTimestamp === 'number'
-          ? upstream.data.receivedAtTimestamp
-          : null,
+      realtimeActive: Boolean(upstreamVal?.checks?.realtimeUpdatesArriving),
+      lastRealtimeAtMs: recvMs,
+      nowSec,
     });
 
     if (!converted.ok) {
+      const blockedSignal = evaluatePyQuotexSignal({
+        validation: converted.validation,
+        analysis: null,
+        structure,
+        latestPrice: normalized.length ? normalized[normalized.length - 1].close : null,
+        period,
+        nowSec,
+        minConfidence,
+      });
       res.json({
         ok: false,
         engineBlocked: true,
         qualityStatus: converted.validation.qualityStatus,
         validation: converted.validation,
+        structure,
+        signal: blockedSignal,
         error: 'Existing AI engine refused input because PyQuotex data failed validation.',
       });
       return;
@@ -579,32 +885,107 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
 
     const card = analyzeOtcMarket({
       symbolInfo: toPyQuotexSymbolInfo(check.symbol, check.marketType, converted.candles, 85),
-      candlesByTf: buildMultiTimeframeFromValidated(converted.candles),
+      candlesByTf: buildMultiTimeframeFromValidated(
+        converted.candles,
+        period === 300
+          ? { m5: converted.candles }
+          : period === 900
+          ? { m15: converted.candles }
+          : period === 1800
+          ? { m30: converted.candles }
+          : period === 3600
+          ? { h1: converted.candles }
+          : period === 14400
+          ? { h4: converted.candles }
+          : undefined
+      ),
       delayedMinutes: 0,
-      minConfidenceScore: 75,
+      minConfidenceScore: minConfidence,
       minPayoutPct: 65,
       streamConnected: true,
+      nowMs: recvMs,
     });
 
+    const analysisSummary: EngineAnalysisSummary = {
+      symbol: card.symbol,
+      name: card.name,
+      bias: card.bias,
+      confidenceScore: card.confidenceScore,
+      validForSignal: card.validForSignal,
+      rejectionReason: card.rejectionReason,
+      setupType: card.setupType ?? 'NEUTRAL',
+      marketRegime: card.marketRegime,
+      candlePsychology: card.candlePsychology,
+      strategyCount: card.strategies.length,
+      confirmingStrategies: card.confirmingStrategies.slice(0, 6),
+      contradictions: card.contradictions.slice(0, 4),
+      lastCandleTime: card.lastCandleTime,
+      trends: card.trends,
+      supportResistanceCondition: card.supportResistanceCondition,
+      indicators: {
+        rsi9: card.indicators.rsi9,
+        ema6: card.indicators.ema6,
+        ema18: card.indicators.ema18,
+        ema21: card.indicators.ema21,
+        macdHistogram: card.indicators.macdHistogram,
+        atr14: card.indicators.atr14,
+        candlePatternName: card.indicators.candlePattern.name,
+      },
+    };
+
+    const signal = evaluatePyQuotexSignal({
+      validation: converted.validation,
+      analysis: analysisSummary,
+      structure,
+      latestPrice: converted.candles[converted.candles.length - 1]?.close ?? null,
+      period,
+      nowSec,
+      minConfidence,
+    });
+
+    const patternSignal = evaluateEnhancedOtcConfluence({
+      candles1m: converted.candles,
+      trends: {
+        '1m': card.trends.m1,
+        '5m': card.trends.m5,
+        '15m': card.trends.m15,
+        '30m': card.trends.m30,
+        '1h': card.trends.h1,
+        '4h': card.trends.h4,
+      },
+      structure,
+    });
+
+    const latestBar = converted.candles[converted.candles.length - 1];
+    const prevBar = converted.candles.length >= 2 ? converted.candles[converted.candles.length - 2] : undefined;
+    const latestClose = latestBar?.close ?? null;
     res.json({
       ok: true,
       engineBlocked: false,
       engineModified: false,
+      candleCount: converted.candles.length,
+      currentPrice: latestClose,
+      latestCandleOpen: latestBar?.open ?? null,
+      previousCandleClose: prevBar?.close ?? null,
+      period,
       validation: converted.validation,
-      analysis: {
-        symbol: card.symbol,
-        name: card.name,
-        bias: card.bias,
-        confidenceScore: card.confidenceScore,
-        validForSignal: card.validForSignal,
-        rejectionReason: card.rejectionReason,
-        setupType: card.setupType ?? 'NEUTRAL',
-        strategyCount: card.strategies.length,
-        confirmingStrategies: card.confirmingStrategies.slice(0, 6),
-        contradictions: card.contradictions.slice(0, 4),
-        lastCandleTime: card.lastCandleTime,
-      },
+      structure,
+      signal,
+      analysis: analysisSummary,
+      patternSignal,
     });
+  });
+
+  app.post('/api/pyquotex/session-cleanup', async (req: Request, res: Response) => {
+    if (!isSameOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const clearedKeys = clearSessionCandles();
+    if (config.enabled && config.serviceUrl) {
+      void proxyJson('/api/pyquotex/session-reset', { method: 'POST' }, 2_500);
+    }
+    res.json({ ok: true, clearedKeys });
   });
 
   app.post('/api/pyquotex/reconnect', async (req: Request, res: Response) => {
@@ -648,6 +1029,49 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       return;
     }
     res.json(upstream.data);
+  });
+
+  // Register isolated multi-market 5-second pre-entry Sniper Engine reusing live PyQuotex feeds
+  registerPyQuotexSniper(app, {
+    isEnabled: () => config.enabled,
+    isConfigured: () => Boolean(config.serviceUrl),
+    fetchMarkets: async () => {
+      const upstream = await proxyJson('/api/pyquotex/markets');
+      if (!upstream.ok || !upstream.data.ok) {
+        const errText = !upstream.ok
+          ? upstream.error
+          : typeof upstream.data.error === 'string'
+          ? upstream.data.error
+          : 'Live Quotex market catalogue unavailable.';
+        return { ok: false, realMarkets: [], otcMarkets: [], error: errText };
+      }
+      return {
+        ok: true,
+        realMarkets: Array.isArray(upstream.data.realMarkets)
+          ? (upstream.data.realMarkets as PyQuotexMarketItem[])
+          : [],
+        otcMarkets: Array.isArray(upstream.data.otcMarkets)
+          ? (upstream.data.otcMarkets as PyQuotexMarketItem[])
+          : [],
+      };
+    },
+    fetchCandles: async (symbol, marketType, period, limit) => {
+      const res = await fetchMergedCandles(symbol, marketType, period, limit);
+      if (!res.ok) return { ok: false, error: res.error };
+      return { ok: true, data: res.data };
+    },
+    isSameOrigin,
+  });
+
+  // Register strictly OTC-only Advanced AI Analysis & 5-Strategy Quant Engine (read-only)
+  registerOtcQuantRoutes(app, {
+    isEnabled: () => config.enabled,
+    isConfigured: () => Boolean(config.serviceUrl),
+    fetchCandles: async (symbol, marketType, period, limit) => {
+      const res = await fetchMergedCandles(symbol, marketType, period, limit);
+      if (!res.ok) return { ok: false, error: res.error };
+      return { ok: true, data: res.data };
+    },
   });
 
   // WebSocket bridge: /ws/pyquotex/market on Express HTTP server

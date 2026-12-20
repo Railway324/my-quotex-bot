@@ -87,6 +87,8 @@ class PyQuotexConnector:
         self._client: Any = None
         self._connect_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
+        self._candle_lock = asyncio.Lock()
+        self._asset_verify_lock = asyncio.Lock()
 
         self._status: str = "DISCONNECTED"
         self._auth_state: str = "NOT_CONFIGURED" if not (self._ssid or (self._email and self._password)) else "IDLE"
@@ -102,10 +104,16 @@ class PyQuotexConnector:
         self._reconnect_task: Optional[asyncio.Task[None]] = None
         self._shutdown_event = asyncio.Event()
         self._active_streams: Set[Tuple[str, int]] = set()
+        self._active_streams_last_used_ms: Dict[Tuple[str, int], int] = {}
+        self._MAX_ACTIVE_STREAMS: int = 12
         self._realtime_last_seen_ms: Dict[str, int] = {}
         self._instruments_cache: List[Dict[str, Any]] = []
         self._instruments_cached_at_ms: int = 0
         self._availability_cache: Dict[str, Dict[str, bool]] = {}
+        self._asset_verify_cache: Dict[Tuple[str, str], Tuple[int, bool, Optional[str]]] = {}
+        self._candle_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+        self._MAX_CACHE_KEYS: int = 40
+        self._MAX_CACHED_CANDLES: int = 480
 
     @property
     def credentials_configured(self) -> bool:
@@ -212,7 +220,7 @@ class PyQuotexConnector:
                 client.set_account_mode(self._account_mode)
                 if self._ssid:
                     client.set_session(user_agent=self._user_agent, ssid=self._ssid)
-                connected, reason = await client.connect()
+                connected, reason = await asyncio.wait_for(client.connect(), timeout=200.0)
                 if not connected:
                     self._client = None
                     is_auth_err = "auth" in str(reason).lower() or "pass" in str(reason).lower() or "login" in str(reason).lower()
@@ -244,13 +252,14 @@ class PyQuotexConnector:
         if self._client is None or not self._active_streams:
             return
         restored: Set[Tuple[str, int]] = set()
-        for sym, period in list(self._active_streams):
+        for sym, period in list(self._active_streams)[: self._MAX_ACTIVE_STREAMS]:
             try:
                 m_type = classify_market_type(sym)
                 ok, _ = await self._verify_asset_no_fallback(sym, m_type)
                 if ok:
-                    await self._client.start_candles_stream(sym, period)
+                    await asyncio.wait_for(self._client.start_candles_stream(sym, period), timeout=2.5)
                     restored.add((sym, period))
+                    self._active_streams_last_used_ms[(sym, period)] = int(time.time() * 1000)
             except Exception:
                 continue
         self._active_streams = restored
@@ -259,23 +268,27 @@ class PyQuotexConnector:
         async with self._connect_lock:
             if self._client is not None:
                 try:
-                    await self._client.close()
+                    await asyncio.wait_for(self._client.close(), timeout=3.0)
                 except Exception:
                     pass
                 self._client = None
             if not preserve_streams:
                 self._active_streams.clear()
+                self._active_streams_last_used_ms.clear()
+                self._candle_cache.clear()
+            self._asset_verify_cache.clear()
             self._status = "DISCONNECTED"
             if self._auth_state == "AUTHENTICATED":
                 self._auth_state = "DISCONNECTED"
 
     async def reconnect(self) -> Dict[str, Any]:
         self._reconnect_attempts += 1
+        self._asset_verify_cache.clear()
         if self._client is not None:
             try:
                 self._status = "RECONNECTING"
-                await self._client.reconnect()
-                if await self._client.check_connect():
+                await asyncio.wait_for(self._client.reconnect(), timeout=10.0)
+                if await asyncio.wait_for(self._client.check_connect(), timeout=3.0):
                     self._status = "CONNECTED"
                     self._auth_state = "AUTHENTICATED"
                     self._reconnect_attempts = 0
@@ -289,11 +302,32 @@ class PyQuotexConnector:
         await self.connect()
         return self.get_status()
 
+    async def reset_session_streams(self) -> Dict[str, Any]:
+        """Stop ephemeral candle streams on session exit to keep Render light while staying connected."""
+        stopped = 0
+        if self._client is not None:
+            for sym, period in list(self._active_streams):
+                try:
+                    await asyncio.wait_for(self._client.stop_candles_stream(sym, period), timeout=1.5)
+                    stopped += 1
+                except Exception:
+                    try:
+                        await asyncio.wait_for(self._client.stop_candles_stream(sym), timeout=1.5)
+                        stopped += 1
+                    except Exception:
+                        pass
+        self._active_streams.clear()
+        self._active_streams_last_used_ms.clear()
+        self._realtime_last_seen_ms.clear()
+        self._asset_verify_cache.clear()
+        self._candle_cache.clear()
+        return {"ok": True, "stoppedStreams": stopped}
+
     async def _is_connected_live(self) -> bool:
         if self._client is None:
             return False
         try:
-            ok = bool(await self._client.check_connect())
+            ok = bool(await asyncio.wait_for(self._client.check_connect(), timeout=2.0))
             if ok:
                 self._status = "CONNECTED"
                 self._auth_state = "AUTHENTICATED"
@@ -363,10 +397,24 @@ class PyQuotexConnector:
 
         now_ms = int(time.time() * 1000)
         if not self._instruments_cache or (now_ms - self._instruments_cached_at_ms) > 30_000:
-            raw_instruments = await self._client.get_instruments()
-            self._instruments_cache = normalize_instruments(raw_instruments)
-            self._instruments_cached_at_ms = now_ms
-            self._last_update_at_ms = now_ms
+            try:
+                raw_instruments = await asyncio.wait_for(self._client.get_instruments(), timeout=5.0)
+                parsed = normalize_instruments(raw_instruments)
+                if parsed:
+                    self._instruments_cache = parsed
+                    self._instruments_cached_at_ms = now_ms
+                    self._last_update_at_ms = now_ms
+            except Exception as exc:
+                self._last_error = self._safe_error_text(exc)
+                if not self._instruments_cache:
+                    return {
+                        "ok": False,
+                        "source": "pyquotex",
+                        "status": self._status,
+                        "error": self._last_error or "Failed to fetch live Quotex instruments.",
+                        "realMarkets": [],
+                        "otcMarkets": [],
+                    }
 
         real_markets = [m for m in self._instruments_cache if m["marketType"] == "REAL"]
         otc_markets = [m for m in self._instruments_cache if m["marketType"] == "OTC"]
@@ -393,29 +441,142 @@ class PyQuotexConnector:
         if err:
             return False, err
 
-        # STRICT: force_open=False so PyQuotex NEVER silently switches Real Market to *_otc!
-        resolved_name, asset_data = await self._client.get_available_asset(symbol, force_open=False)
-        if not resolved_name or not asset_data:
-            return False, f"Asset '{symbol}' is not available in PyQuotex instruments."
-        resolved_type = classify_market_type(str(resolved_name))
-        if resolved_type != market_type.upper():
-            return False, (
-                f"Rejected unexpected category switch: requested {market_type}, "
-                f"library returned '{resolved_name}' ({resolved_type})."
-            )
-        _, open_info = await self._client.check_asset_open(symbol)
-        is_open = bool(open_info[2]) if isinstance(open_info, (list, tuple)) and len(open_info) >= 3 else False
-        if not is_open:
-            return False, f"Asset '{symbol}' is currently closed on Quotex."
-        return True, None
+        cache_key = (symbol, market_type.upper())
+        now_ms = int(time.time() * 1000)
+        cached = self._asset_verify_cache.get(cache_key)
+        if cached is not None:
+            cached_at_ms, cached_ok, cached_err = cached
+            ttl_ms = 20_000 if cached_ok else 5_000
+            if now_ms - cached_at_ms < ttl_ms:
+                return cached_ok, cached_err
 
-    async def get_candles(
+        async with self._asset_verify_lock:
+            now_ms = int(time.time() * 1000)
+            cached = self._asset_verify_cache.get(cache_key)
+            if cached is not None:
+                cached_at_ms, cached_ok, cached_err = cached
+                ttl_ms = 20_000 if cached_ok else 5_000
+                if now_ms - cached_at_ms < ttl_ms:
+                    return cached_ok, cached_err
+
+            # STRICT: force_open=False so PyQuotex NEVER silently switches Real Market to *_otc!
+            try:
+                resolved_name, asset_data = await asyncio.wait_for(
+                    self._client.get_available_asset(symbol, force_open=False),
+                    timeout=3.0,
+                )
+            except Exception as exc:
+                err_msg = f"Asset availability check timed out or failed for '{symbol}': {self._safe_error_text(exc)}"
+                self._asset_verify_cache[cache_key] = (now_ms, False, err_msg)
+                return False, err_msg
+
+            if not resolved_name or not asset_data:
+                err_msg = f"Asset '{symbol}' is not available in PyQuotex instruments."
+                self._asset_verify_cache[cache_key] = (now_ms, False, err_msg)
+                return False, err_msg
+
+            resolved_type = classify_market_type(str(resolved_name))
+            if resolved_type != market_type.upper():
+                err_msg = (
+                    f"Rejected unexpected category switch: requested {market_type}, "
+                    f"library returned '{resolved_name}' ({resolved_type})."
+                )
+                self._asset_verify_cache[cache_key] = (now_ms, False, err_msg)
+                return False, err_msg
+
+            try:
+                _, open_info = await asyncio.wait_for(self._client.check_asset_open(symbol), timeout=3.0)
+            except Exception as exc:
+                err_msg = f"Asset open-state check failed for '{symbol}': {self._safe_error_text(exc)}"
+                self._asset_verify_cache[cache_key] = (now_ms, False, err_msg)
+                return False, err_msg
+
+            is_open = bool(open_info[2]) if isinstance(open_info, (list, tuple)) and len(open_info) >= 3 else False
+            if not is_open:
+                err_msg = f"Asset '{symbol}' is currently closed on Quotex."
+                self._asset_verify_cache[cache_key] = (now_ms, False, err_msg)
+                return False, err_msg
+
+            self._asset_verify_cache[cache_key] = (now_ms, True, None)
+            return True, None
+
+    @staticmethod
+    def _merge_normalized_candles(
+        *batches: List[Dict[str, Any]],
+        limit: int = 480,
+    ) -> List[Dict[str, Any]]:
+        """Deduplicate normalized candles by aligned Unix start time and sort ascending."""
+        by_time: Dict[int, Dict[str, Any]] = {}
+        for batch in batches:
+            if not batch:
+                continue
+            for bar in batch:
+                ts = bar.get("time")
+                if not isinstance(ts, int):
+                    continue
+                existing = by_time.get(ts)
+                if existing is None:
+                    by_time[ts] = dict(bar)
+                else:
+                    merged_bar = dict(bar)
+                    if merged_bar.get("volume") is None and existing.get("volume") is not None:
+                        merged_bar["volume"] = existing["volume"]
+                    by_time[ts] = merged_bar
+        ordered = sorted(by_time.values(), key=lambda c: int(c["time"]))
+        if limit > 0 and len(ordered) > limit:
+            ordered = ordered[-limit:]
+        return ordered
+
+    def _store_candle_cache(
+        self,
+        symbol: str,
+        period: int,
+        candles: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        key = (symbol, period)
+        existing = self._candle_cache.pop(key, [])
+        merged = self._merge_normalized_candles(existing, candles, limit=self._MAX_CACHED_CANDLES)
+        if merged:
+            self._candle_cache[key] = merged
+            while len(self._candle_cache) > self._MAX_CACHE_KEYS:
+                oldest_key = next(iter(self._candle_cache))
+                self._candle_cache.pop(oldest_key, None)
+        return merged
+
+    async def _ensure_stream(self, symbol: str, period: int) -> None:
+        stream_key = (symbol, period)
+        now_ms = int(time.time() * 1000)
+        self._active_streams_last_used_ms[stream_key] = now_ms
+        if stream_key in self._active_streams or self._client is None:
+            return
+        while len(self._active_streams) >= self._MAX_ACTIVE_STREAMS:
+            oldest_key = min(
+                self._active_streams,
+                key=lambda k: self._active_streams_last_used_ms.get(k, 0),
+            )
+            self._active_streams.discard(oldest_key)
+            self._active_streams_last_used_ms.pop(oldest_key, None)
+            try:
+                await asyncio.wait_for(
+                    self._client.stop_candles_stream(oldest_key[0], oldest_key[1]),
+                    timeout=1.0,
+                )
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(self._client.start_candles_stream(symbol, period), timeout=2.5)
+            self._active_streams.add(stream_key)
+        except Exception:
+            pass
+
+    async def _fetch_candles_internal(
         self,
         *,
         symbol: str,
         market_type: str,
         period: int = 60,
         limit: int = 120,
+        deep_history: bool = False,
     ) -> Dict[str, Any]:
         err = validate_symbol_and_category(symbol, market_type)
         if err:
@@ -455,30 +616,138 @@ class PyQuotexConnector:
             }
 
         bounded_limit = max(1, min(limit, 1000))
-        offset_seconds = bounded_limit * period
+        cached_existing = self._candle_cache.get((symbol, period), [])
+        collected: List[Dict[str, Any]] = []
         now_sec = int(time.time())
-
-        if offset_seconds > period * 300:
-            raw_candles = await self._client.get_historical_candles(symbol, offset_seconds, period)
-        else:
-            raw_candles = await self._client.get_candles(symbol, now_sec, offset_seconds, period)
-
         recv_ms = int(time.time() * 1000)
-        candles = normalize_candle_collection(
-            raw_candles,
-            period=period,
-            received_at_ms=recv_ms,
-            server_now_sec=now_sec,
-            limit=bounded_limit,
-        )
 
-        stream_key = (symbol, period)
-        if stream_key not in self._active_streams:
+        async with self._candle_lock:
+            now_sec = int(time.time())
+            recv_ms = int(time.time() * 1000)
+            primary_count = min(bounded_limit, 120) if not deep_history else min(bounded_limit, 240)
+            raw_candles: Any = []
             try:
-                await self._client.start_candles_stream(symbol, period)
-                self._active_streams.add(stream_key)
-            except Exception:
-                pass
+                raw_candles = await asyncio.wait_for(
+                    self._client.get_candles(symbol, now_sec, primary_count * period, period),
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                self._last_error = self._safe_error_text(exc)
+                raw_candles = []
+
+            collected = normalize_candle_collection(
+                raw_candles,
+                period=period,
+                received_at_ms=recv_ms,
+                server_now_sec=now_sec,
+            )
+            collected = self._merge_normalized_candles(collected, limit=self._MAX_CACHED_CANDLES)
+            initial_count = len(collected)
+
+            # Merge any live forming tick/bar currently buffered in PyQuotex's realtime stream
+            stream_key = (symbol, period)
+            if stream_key in self._active_streams and hasattr(self._client, "get_realtime_candles"):
+                try:
+                    raw_rt = await asyncio.wait_for(self._client.get_realtime_candles(symbol), timeout=1.5)
+                    rt_norm = normalize_candle_collection(
+                        raw_rt,
+                        period=period,
+                        received_at_ms=recv_ms,
+                        server_now_sec=now_sec,
+                    )
+                    if rt_norm:
+                        collected = self._merge_normalized_candles(
+                            collected,
+                            rt_norm,
+                            limit=self._MAX_CACHED_CANDLES,
+                        )
+                except Exception:
+                    pass
+
+            # Deep history retrieval when PyQuotex's primary call only returns 11-15 recent bars
+            target_bars = bounded_limit if deep_history else min(bounded_limit, 120)
+            cached_plus_fresh_count = len(
+                self._merge_normalized_candles(cached_existing, collected, limit=self._MAX_CACHED_CANDLES)
+            )
+            needs_backfill = len(collected) < target_bars and (deep_history or cached_plus_fresh_count < target_bars)
+
+            if needs_backfill:
+                loop_start = time.monotonic()
+                max_budget_sec = 10.0 if deep_history else 4.5
+
+                # 1. Try library's get_historical_candles when available and within timeout budget
+                if deep_history and hasattr(self._client, "get_historical_candles"):
+                    try:
+                        hist_seconds = min(bounded_limit, 360) * period
+                        raw_hist = await asyncio.wait_for(
+                            self._client.get_historical_candles(symbol, hist_seconds, period),
+                            timeout=4.5,
+                        )
+                        hist_norm = normalize_candle_collection(
+                            raw_hist,
+                            period=period,
+                            received_at_ms=recv_ms,
+                            server_now_sec=now_sec,
+                        )
+                        if hist_norm:
+                            collected = self._merge_normalized_candles(
+                                hist_norm,
+                                collected,
+                                limit=self._MAX_CACHED_CANDLES,
+                            )
+                    except Exception:
+                        pass
+
+                # 2. Bounded backward cursor stepping with moderate chunk span so Quotex doesn't clamp
+                max_chunks = 8 if deep_history else 4
+                earliest_ts: Optional[int] = int(collected[0]["time"]) if collected else None
+                cursor_end = (earliest_ts - 1) if earliest_ts is not None else (now_sec - primary_count * period)
+
+                for _ in range(max_chunks):
+                    if len(collected) >= target_bars:
+                        break
+                    if (time.monotonic() - loop_start) >= max_budget_sec:
+                        break
+
+                    remaining_needed = max(15, target_bars - len(collected))
+                    chunk_bars = min(40, remaining_needed)
+                    chunk_span_sec = chunk_bars * period
+                    try:
+                        extra_raw = await asyncio.wait_for(
+                            self._client.get_candles(symbol, cursor_end, chunk_span_sec, period),
+                            timeout=3.0,
+                        )
+                    except Exception:
+                        break
+
+                    extra_norm = normalize_candle_collection(
+                        extra_raw,
+                        period=period,
+                        received_at_ms=recv_ms,
+                        server_now_sec=now_sec,
+                    )
+                    if not extra_norm:
+                        break
+
+                    extra_norm = self._merge_normalized_candles(extra_norm, limit=self._MAX_CACHED_CANDLES)
+                    chunk_earliest = int(extra_norm[0]["time"])
+
+                    # Stop only if zero strictly older bars were discovered
+                    if earliest_ts is not None and chunk_earliest >= earliest_ts:
+                        break
+
+                    collected = self._merge_normalized_candles(
+                        extra_norm,
+                        collected,
+                        limit=self._MAX_CACHED_CANDLES,
+                    )
+                    earliest_ts = int(collected[0]["time"]) if collected else chunk_earliest
+                    cursor_end = earliest_ts - 1
+
+            await self._ensure_stream(symbol, period)
+
+        merged_session = self._store_candle_cache(symbol, period, collected) if collected else cached_existing
+        candles = merged_session[-bounded_limit:] if merged_session else []
 
         # Track per-timeframe availability truthfully
         tf_map = self._availability_cache.setdefault(symbol, {})
@@ -494,7 +763,7 @@ class PyQuotexConnector:
             period=period,
             candles=candles,
             connection_active=connected,
-            realtime_active=stream_key in self._active_streams,
+            realtime_active=(symbol, period) in self._active_streams,
             last_realtime_at_ms=self._realtime_last_seen_ms.get(symbol),
             server_now_sec=now_sec,
         )
@@ -511,6 +780,7 @@ class PyQuotexConnector:
             "latestCandle": latest,
             "volumeAvailable": any(c.get("volume") is not None for c in candles),
             "candleCount": len(candles),
+            "historyBackfilled": len(candles) > initial_count,
             "timeframeAvailability": {
                 PERIOD_LABELS[p]: tf_map.get(PERIOD_LABELS[p])
                 for p in SUPPORTED_PERIODS
@@ -519,6 +789,66 @@ class PyQuotexConnector:
             "candles": candles,
             "receivedAtTimestamp": recv_ms,
         }
+
+    async def get_candles(
+        self,
+        *,
+        symbol: str,
+        market_type: str,
+        period: int = 60,
+        limit: int = 120,
+    ) -> Dict[str, Any]:
+        try:
+            return await self._fetch_candles_internal(
+                symbol=symbol,
+                market_type=market_type,
+                period=period,
+                limit=limit,
+                deep_history=False,
+            )
+        except Exception as exc:
+            err_text = self._safe_error_text(exc)
+            self._last_error = err_text
+            return {
+                "ok": False,
+                "source": "pyquotex",
+                "symbol": symbol,
+                "marketType": market_type.upper(),
+                "period": period,
+                "qualityStatus": "ERROR",
+                "error": err_text,
+                "candles": [],
+            }
+
+    async def get_candles_history(
+        self,
+        *,
+        symbol: str,
+        market_type: str,
+        period: int = 60,
+        limit: int = 240,
+    ) -> Dict[str, Any]:
+        try:
+            return await self._fetch_candles_internal(
+                symbol=symbol,
+                market_type=market_type,
+                period=period,
+                limit=limit,
+                deep_history=True,
+            )
+        except Exception as exc:
+            err_text = self._safe_error_text(exc)
+            self._last_error = err_text
+            return {
+                "ok": False,
+                "source": "pyquotex",
+                "symbol": symbol,
+                "marketType": market_type.upper(),
+                "period": period,
+                "qualityStatus": "ERROR",
+                "error": err_text,
+                "candles": [],
+            }
 
     async def get_price(self, *, symbol: str, market_type: str, period: int = 60) -> Dict[str, Any]:
         err = validate_symbol_and_category(symbol, market_type)
@@ -531,8 +861,18 @@ class PyQuotexConnector:
         if not asset_ok:
             return {"ok": False, "error": asset_err}
 
-        await self._client.start_realtime_price(symbol, period)
-        raw_price = await self._client.get_realtime_price(symbol)
+        try:
+            await asyncio.wait_for(self._client.start_realtime_price(symbol, period), timeout=2.5)
+            raw_price = await asyncio.wait_for(self._client.get_realtime_price(symbol), timeout=2.5)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "source": "pyquotex",
+                "symbol": symbol,
+                "marketType": market_type.upper(),
+                "error": f"Realtime price unavailable: {self._safe_error_text(exc)}",
+            }
+
         recv_ms = int(time.time() * 1000)
         normalized = normalize_realtime_price(raw_price, symbol, received_at_ms=recv_ms)
         if normalized is None:
@@ -558,8 +898,19 @@ class PyQuotexConnector:
         if not asset_ok:
             return {"ok": False, "error": asset_err}
 
-        await self._client.start_realtime_sentiment(symbol, period)
-        raw_sent = await self._client.get_realtime_sentiment(symbol)
+        try:
+            await asyncio.wait_for(self._client.start_realtime_sentiment(symbol, period), timeout=2.5)
+            raw_sent = await asyncio.wait_for(self._client.get_realtime_sentiment(symbol), timeout=2.5)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "source": "pyquotex",
+                "symbol": symbol,
+                "marketType": market_type.upper(),
+                "isExchangeVolume": False,
+                "error": f"Trader sentiment unavailable: {self._safe_error_text(exc)}",
+            }
+
         recv_ms = int(time.time() * 1000)
         normalized = normalize_sentiment(raw_sent, symbol, received_at_ms=recv_ms)
         if normalized is None:
@@ -597,13 +948,28 @@ class PyQuotexConnector:
                     "error": asset_err,
                     "timestamp": int(time.time() * 1000),
                 }
-            await self._client.start_candles_stream(symbol, period)
-            self._active_streams.add(stream_key)
+            await self._ensure_stream(symbol, period)
 
-        # Verified v1.1.0 signature: get_realtime_candles(asset) accepts ONLY asset
-        raw_rt = await self._client.get_realtime_candles(symbol)
+        try:
+            # Verified v1.1.0 signature: get_realtime_candles(asset) accepts ONLY asset
+            raw_rt = await asyncio.wait_for(self._client.get_realtime_candles(symbol), timeout=2.5)
+        except Exception as exc:
+            return {
+                "type": "status",
+                "source": "pyquotex",
+                "symbol": symbol,
+                "marketType": market_type.upper(),
+                "connected": True,
+                "status": "RETRYING",
+                "error": f"Transient snapshot timeout: {self._safe_error_text(exc)}",
+                "timestamp": int(time.time() * 1000),
+            }
+
         recv_ms = int(time.time() * 1000)
         candles = normalize_candle_collection(raw_rt, period=period, received_at_ms=recv_ms)
+        candles = self._merge_normalized_candles(candles, limit=60)
+        if candles:
+            self._store_candle_cache(symbol, period, candles)
         latest = candles[-1] if candles else None
         if latest:
             self._realtime_last_seen_ms[symbol] = recv_ms

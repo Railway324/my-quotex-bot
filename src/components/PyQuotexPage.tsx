@@ -22,6 +22,10 @@ import {
   formatUtcIso,
   isPyQuotexOtcSymbol,
 } from '../engine/pyquotex';
+import {
+  applyLivePriceTick,
+  mergePyQuotexCandles,
+} from '../engine/pyquotexStructure';
 
 interface PyQuotexStatusResponse {
   provider: string;
@@ -95,27 +99,6 @@ interface PriceResponse {
   error?: string;
 }
 
-interface AnalyzePreviewResponse {
-  ok: boolean;
-  engineBlocked?: boolean;
-  engineModified?: boolean;
-  qualityStatus?: string;
-  error?: string;
-  analysis?: {
-    symbol: string;
-    name: string;
-    bias: string;
-    confidenceScore: number;
-    validForSignal: boolean;
-    rejectionReason: string | null;
-    setupType: string;
-    strategyCount: number;
-    confirmingStrategies: string[];
-    contradictions: string[];
-    lastCandleTime: number;
-  };
-}
-
 interface PyQuotexPageProps {
   onBackToDashboard: () => void;
 }
@@ -136,12 +119,12 @@ const VALIDATION_LABELS: Array<{ key: keyof PyQuotexValidationReport['checks']; 
 
 export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
   const [status, setStatus] = useState<PyQuotexStatusResponse | null>(null);
-  const [marketType, setMarketType] = useState<PyQuotexMarketType>('REAL');
+  const [marketType, setMarketType] = useState<PyQuotexMarketType>('OTC');
   const [realMarkets, setRealMarkets] = useState<PyQuotexMarketItem[]>([]);
   const [otcMarkets, setOtcMarkets] = useState<PyQuotexMarketItem[]>([]);
   const [liveCatalogue, setLiveCatalogue] = useState(false);
 
-  const [selectedSymbol, setSelectedSymbol] = useState<string>('EURUSD');
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('EURUSD_otc');
   const [selectedPeriod, setSelectedPeriod] = useState<number>(60);
 
   const [candleData, setCandleData] = useState<CandlesResponse | null>(null);
@@ -159,15 +142,41 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
   const [verifyResult, setVerifyResult] = useState<VerifyResponse | null>(null);
   const [otpCode, setOtpCode] = useState('');
   const [otpMessage, setOtpMessage] = useState<string | null>(null);
-  const [enginePreview, setEnginePreview] = useState<AnalyzePreviewResponse | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
+  const [autoSwitchNotice, setAutoSwitchNotice] = useState<string | null>(null);
+
   const wsRef = useRef<WebSocket | null>(null);
+  const priceInFlightRef = useRef(false);
+  const autoSwitchedOnceRef = useRef(false);
 
   const activeList = marketType === 'REAL' ? realMarkets : otcMarkets;
 
+  const updateLivePrice = useCallback((nextPrice: number, tsMs: number, period: number, sourceTs?: number | null) => {
+    if (!Number.isFinite(nextPrice) || nextPrice <= 0) return;
+    const normalizedMs = tsMs < 1e12 ? tsMs * 1000 : tsMs;
+    setPriceData({
+      ok: true,
+      price: nextPrice,
+      sourceTimestamp: sourceTs ?? Math.floor(normalizedMs / 1000),
+      receivedAtTimestamp: normalizedMs,
+    });
+    setLastWsUpdateMs(normalizedMs);
+    setCandleData((curr) => {
+      if (!curr || !curr.candles || curr.candles.length === 0) return curr;
+      const updated = applyLivePriceTick(curr.candles, nextPrice, normalizedMs, period);
+      return {
+        ...curr,
+        candles: updated,
+        candleCount: updated.length,
+        latestCandle: updated[updated.length - 1],
+        currentPrice: nextPrice,
+        receivedAtTimestamp: normalizedMs,
+      };
+    });
+  }, []);
+
   const loadStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/pyquotex/status');
+      const res = await fetch('/api/pyquotex/status', { cache: 'no-store' });
       const data = (await res.json()) as PyQuotexStatusResponse;
       setStatus(data);
       return data;
@@ -178,7 +187,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
 
   const loadMarkets = useCallback(async () => {
     try {
-      const res = await fetch('/api/pyquotex/markets');
+      const res = await fetch('/api/pyquotex/markets', { cache: 'no-store' });
       const data = (await res.json()) as MarketsResponse;
       setRealMarkets(data.realMarkets ?? []);
       setOtcMarkets(data.otcMarkets ?? []);
@@ -199,46 +208,79 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
         limit: '120',
       }).toString();
 
-      const [candlesRes, priceRes, sentRes] = await Promise.all([
-        fetch(`/api/pyquotex/candles?${qs}`),
-        fetch(`/api/pyquotex/price?symbol=${encodeURIComponent(sym)}&marketType=${type}&period=${period}`),
-        fetch(`/api/pyquotex/sentiment?symbol=${encodeURIComponent(sym)}&marketType=${type}&period=${period}`),
+      const [candlesRes, priceRes] = await Promise.all([
+        fetch(`/api/pyquotex/candles?${qs}`, { cache: 'no-store' }),
+        fetch(`/api/pyquotex/price?symbol=${encodeURIComponent(sym)}&marketType=${type}&period=${period}`, {
+          cache: 'no-store',
+        }),
       ]);
 
-      const [candlesJson, priceJson, sentJson] = await Promise.all([
+      const [candlesJson, priceJson] = await Promise.all([
         candlesRes.json() as Promise<CandlesResponse>,
         priceRes.json() as Promise<PriceResponse>,
-        sentRes.json() as Promise<(PyQuotexSentiment & { ok: true }) | { ok: false; error?: string }>,
       ]);
 
       setCandleData(candlesJson);
       setPriceData(priceJson);
-      setSentimentData(sentJson);
+
+      fetch(`/api/pyquotex/sentiment?symbol=${encodeURIComponent(sym)}&marketType=${type}&period=${period}`)
+        .then((r) => r.json() as Promise<(PyQuotexSentiment & { ok: true }) | { ok: false; error?: string }>)
+        .then((sentJson) => setSentimentData(sentJson))
+        .catch(() => {
+          // Leave previous sentiment untouched on transient timeout
+        });
     } finally {
       setLoading(false);
     }
   }, []);
 
-  // Initial load + periodic status sync
   useEffect(() => {
     void loadStatus();
     void loadMarkets();
-    const id = setInterval(() => {
-      void loadStatus();
-    }, 6000);
-    return () => clearInterval(id);
+    const id = setInterval(() => void loadStatus(), 6000);
+    const mId = setInterval(() => void loadMarkets(), 30_000);
+    return () => {
+      clearInterval(id);
+      clearInterval(mId);
+    };
   }, [loadStatus, loadMarkets]);
 
-  // Helper that updates market category and symbol atomically (prevents cross-category requests)
+  useEffect(() => {
+    if (autoSwitchedOnceRef.current || !liveCatalogue) return;
+    if (realMarkets.length === 0 && otcMarkets.length === 0) return;
+    autoSwitchedOnceRef.current = true;
+
+    const openOtc = [...otcMarkets]
+      .filter((m) => m.isOpen)
+      .sort((a, b) => (b.payout1m ?? 0) - (a.payout1m ?? 0));
+    if (openOtc.length > 0) {
+      const preferredOtc = openOtc.find((m) => m.symbol === 'EURUSD_otc') ?? openOtc[0];
+      setMarketType('OTC');
+      setSelectedSymbol(preferredOtc.symbol);
+      return;
+    }
+
+    const openReal = realMarkets.filter((m) => m.isOpen);
+    if (openReal.length > 0) {
+      const preferredReal = openReal.find((m) => m.symbol === 'EURUSD') ?? openReal[0];
+      setMarketType('REAL');
+      setSelectedSymbol(preferredReal.symbol);
+      setAutoSwitchNotice(`OTC markets are closed — inspecting live open real market (${preferredReal.name}).`);
+    }
+  }, [liveCatalogue, realMarkets, otcMarkets]);
+
   const handleSwitchMarketType = useCallback(
     (nextType: PyQuotexMarketType) => {
       const list = nextType === 'REAL' ? realMarkets : otcMarkets;
+      const openList = list.filter((m) => m.isOpen).sort((a, b) => (b.payout1m ?? 0) - (a.payout1m ?? 0));
       setMarketType(nextType);
-      setEnginePreview(null);
-      if (list.length > 0) {
+      setAutoSwitchNotice(null);
+      if (openList.length > 0) {
+        setSelectedSymbol(openList[0].symbol);
+      } else if (list.length > 0) {
         setSelectedSymbol(list[0].symbol);
       } else {
-        setSelectedSymbol(nextType === 'REAL' ? 'EURUSD' : 'USDBDT_otc');
+        setSelectedSymbol(nextType === 'REAL' ? 'EURUSD' : 'EURUSD_otc');
       }
     },
     [realMarkets, otcMarkets]
@@ -249,13 +291,43 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
     ((marketType === 'OTC' && isPyQuotexOtcSymbol(selectedSymbol)) ||
       (marketType === 'REAL' && !isPyQuotexOtcSymbol(selectedSymbol)));
 
-  // Fetch REST data whenever selection or enabled state changes (strict category guard)
   useEffect(() => {
     if (!symbolMatchesCategory) return;
     void loadMarketData(selectedSymbol, marketType, selectedPeriod);
   }, [selectedSymbol, marketType, selectedPeriod, status?.enabled, symbolMatchesCategory, loadMarketData]);
 
-  // Persistent WebSocket bridge with automatic exponential backoff reconnect
+  // 1-second live price ticker (diagnostic preview)
+  useEffect(() => {
+    if (!status?.enabled || !status?.connected || !symbolMatchesCategory) return;
+    const id = setInterval(() => {
+      if (priceInFlightRef.current) return;
+      priceInFlightRef.current = true;
+      fetch(
+        `/api/pyquotex/price?symbol=${encodeURIComponent(selectedSymbol)}&marketType=${marketType}&period=${selectedPeriod}`,
+        { cache: 'no-store' }
+      )
+        .then((r) => r.json() as Promise<PriceResponse>)
+        .then((json) => {
+          if (json.ok && typeof json.price === 'number') {
+            updateLivePrice(
+              json.price,
+              json.receivedAtTimestamp ?? Date.now(),
+              selectedPeriod,
+              json.sourceTimestamp
+            );
+          }
+        })
+        .catch(() => {
+          // Transient tick error ignored
+        })
+        .finally(() => {
+          priceInFlightRef.current = false;
+        });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [status?.enabled, status?.connected, selectedSymbol, marketType, selectedPeriod, symbolMatchesCategory, updateLivePrice]);
+
+  // WebSocket bridge status & live candle updates
   useEffect(() => {
     if (wsRef.current) {
       wsRef.current.close();
@@ -311,30 +383,25 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
             setWsStatus('RECONNECTING');
           } else if (msg.type === 'market_update') {
             setWsStatus('OPEN');
-            setLastWsUpdateMs(msg.receivedAtTimestamp ?? Date.now());
+            const tsMs = msg.receivedAtTimestamp ?? Date.now();
+            setLastWsUpdateMs(tsMs);
             if (typeof msg.currentPrice === 'number') {
-              setPriceData((prev) => ({
-                ok: true,
-                price: msg.currentPrice as number,
-                sourceTimestamp: msg.latestCandle?.sourceTimestamp ?? prev?.sourceTimestamp ?? null,
-                receivedAtTimestamp: msg.receivedAtTimestamp ?? Date.now(),
-              }));
+              updateLivePrice(msg.currentPrice, tsMs, selectedPeriod, msg.latestCandle?.sourceTimestamp);
             }
             if (msg.latestCandle) {
               setCandleData((prev) => {
                 if (!prev) return prev;
-                const existing = prev.candles ?? [];
-                const next = [...existing];
-                const idx = next.findIndex((c) => c.time === msg.latestCandle!.time);
-                if (idx >= 0) next[idx] = msg.latestCandle!;
-                else next.push(msg.latestCandle!);
+                const merged = mergePyQuotexCandles(prev.candles ?? [], [msg.latestCandle!], selectedPeriod, {
+                  nowSec: Math.floor(tsMs / 1000),
+                  limit: 120,
+                });
                 return {
                   ...prev,
-                  latestCandle: msg.latestCandle,
-                  currentPrice: msg.latestCandle!.close,
-                  candles: next,
-                  candleCount: next.length,
-                  receivedAtTimestamp: msg.receivedAtTimestamp ?? Date.now(),
+                  latestCandle: merged[merged.length - 1] ?? msg.latestCandle,
+                  currentPrice: msg.currentPrice ?? msg.latestCandle!.close,
+                  candles: merged,
+                  candleCount: merged.length,
+                  receivedAtTimestamp: tsMs,
                 };
               });
             }
@@ -355,7 +422,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
         wsRef.current = null;
       }
     };
-  }, [status?.enabled, status?.serviceConfigured, selectedSymbol, marketType, selectedPeriod, symbolMatchesCategory]);
+  }, [status?.enabled, status?.serviceConfigured, selectedSymbol, marketType, selectedPeriod, symbolMatchesCategory, updateLivePrice]);
 
   const handleToggleEnabled = async () => {
     setToggling(true);
@@ -389,7 +456,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
   const handleVerifyBackend = async () => {
     setVerifying(true);
     try {
-      const res = await fetch('/api/pyquotex/verify');
+      const res = await fetch('/api/pyquotex/verify', { cache: 'no-store' });
       const data = (await res.json()) as VerifyResponse;
       setVerifyResult(data);
       await loadStatus();
@@ -416,22 +483,14 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
     }
   };
 
-  const handleAnalyzePreview = async () => {
-    setPreviewLoading(true);
-    try {
-      const res = await fetch(
-        `/api/pyquotex/analyze-preview?symbol=${encodeURIComponent(selectedSymbol)}&marketType=${marketType}`
-      );
-      const data = (await res.json()) as AnalyzePreviewResponse;
-      setEnginePreview(data);
-    } finally {
-      setPreviewLoading(false);
-    }
-  };
-
   const latestCandle = candleData?.latestCandle ?? null;
   const validation = candleData?.validation ?? null;
-  const currentPrice = priceData?.ok ? priceData.price : candleData?.currentPrice ?? null;
+  const currentPrice: number | null =
+    priceData?.ok && typeof priceData.price === 'number'
+      ? priceData.price
+      : typeof candleData?.currentPrice === 'number'
+      ? candleData.currentPrice
+      : null;
   const qualityStatus = validation?.qualityStatus ?? candleData?.qualityStatus ?? status?.status ?? 'DISCONNECTED';
   const lastUpdateAt = lastWsUpdateMs ?? candleData?.receivedAtTimestamp ?? status?.lastUpdateAt ?? null;
   const statusTone = status?.connected
@@ -440,7 +499,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
     ? 'border-amber-400/50 bg-amber-500/10 text-amber-300'
     : 'border-rose-500/40 bg-rose-500/10 text-[#EA3943]';
 
-  const chartCandles = useMemo(() => (candleData?.candles ?? []).slice(-40), [candleData?.candles]);
+  const tableCandles = useMemo(() => (candleData?.candles ?? []).slice(-40), [candleData?.candles]);
 
   return (
     <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_rgba(34,211,238,0.06),_transparent_50%),#050912] text-slate-100">
@@ -449,19 +508,20 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
+              data-testid="back-to-otc-btn"
               onClick={onBackToDashboard}
-              className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#0B1220] hover:border-slate-500 px-3 py-1.5 text-xs font-semibold text-slate-200 transition cursor-pointer"
+              className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#0B1220] hover:border-[#22D3EE] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:text-white transition cursor-pointer whitespace-nowrap"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              Dashboard
+              OTC analysis
             </button>
             <div className="min-w-0">
               <h1 className="text-sm sm:text-base font-extrabold tracking-wide text-white truncate flex items-center gap-2">
                 <Database className="w-4 h-4 text-[#22D3EE] shrink-0" />
-                PyQuotex Direct Chart Data
+                System Console — Connections & Diagnostics
               </h1>
               <p className="text-[11px] text-slate-400 truncate">
-                Standalone data provider verification · Demo / Practice only · No auto-trading
+                Live PyQuotex connection status, validation checks, and raw OHLC diagnostics
               </p>
             </div>
           </div>
@@ -472,7 +532,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
               data-testid="pyquotex-toggle-btn"
               disabled={toggling}
               onClick={() => void handleToggleEnabled()}
-              className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition cursor-pointer ${
+              className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition cursor-pointer whitespace-nowrap ${
                 status?.enabled
                   ? 'border-emerald-500/50 bg-emerald-500/15 text-[#16C784] hover:bg-emerald-500/25'
                   : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
@@ -485,7 +545,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
               type="button"
               disabled={reconnecting || !status?.enabled}
               onClick={() => void handleReconnect()}
-              className="flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 disabled:opacity-40 px-3 py-1.5 text-xs font-bold text-[#22D3EE] transition cursor-pointer"
+              className="flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 disabled:opacity-40 px-3 py-1.5 text-xs font-bold text-[#22D3EE] transition cursor-pointer whitespace-nowrap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${reconnecting ? 'animate-spin' : ''}`} />
               Reconnect
@@ -497,7 +557,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
       <main className="max-w-6xl mx-auto px-4 py-5 space-y-5">
         {/* Connection, Authentication & Data Availability Status Banner */}
         <section className={`rounded-2xl border p-4 space-y-3 ${statusTone}`}>
-          <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
             <div className="space-y-1 min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-extrabold tracking-wide uppercase">
@@ -512,22 +572,22 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
               </div>
               <p className="text-xs text-slate-200 leading-relaxed">
                 {status?.connected
-                  ? 'Persistent Quotex chart data connection is active. Candles are validated before any read-only AI engine preview.'
+                  ? 'Live Quotex chart data connection is active and healthy. Candles and ticks are streaming to the main OTC analysis page.'
                   : status?.error ??
                     'Waiting for standalone Python 3.12+ FastAPI service under /pyquotex_service/.'}
               </p>
             </div>
-            <div className="flex flex-col items-end gap-1.5 font-mono text-[11px] text-slate-300 shrink-0">
-              <div className="flex items-center gap-1 text-[#16C784]">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                Credentials Server-Only
+            <div className="flex flex-row flex-wrap sm:flex-col items-center sm:items-end justify-between sm:justify-start gap-2 font-mono text-[11px] text-slate-300 shrink-0">
+              <div className="flex items-center gap-1 text-[#16C784] whitespace-nowrap">
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>Credentials Server-Only</span>
               </div>
               <button
                 type="button"
                 data-testid="pyquotex-verify-btn"
                 disabled={verifying}
                 onClick={() => void handleVerifyBackend()}
-                className="rounded-lg border border-slate-600/80 bg-[#050912]/70 hover:border-[#22D3EE] px-2.5 py-1 text-[11px] font-bold text-[#22D3EE] transition cursor-pointer"
+                className="rounded-lg border border-slate-600/80 bg-[#050912]/70 hover:border-[#22D3EE] px-2.5 py-1 text-[11px] font-bold text-[#22D3EE] whitespace-nowrap shrink-0 transition cursor-pointer"
               >
                 {verifying ? 'Verifying...' : 'Verify Backend Link'}
               </button>
@@ -616,7 +676,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
           )}
         </section>
 
-        {/* Setup Guide when Python backend service is not running yet */}
+        {/* Setup Guide when Python backend service is unavailable */}
         {(!status?.serviceConfigured || status?.status === 'SERVICE_UNREACHABLE' || status?.status === 'DISABLED') && (
           <section className="rounded-2xl border border-amber-500/30 bg-[#0B1220] p-4 space-y-2">
             <div className="flex items-center gap-2 text-amber-300 text-sm font-bold">
@@ -624,14 +684,10 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
               Python 3.12+ Service Setup Required for Live Quotex Data
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              Browsers cannot execute Python libraries directly. Deploy the included standalone service in{' '}
-              <code className="font-mono text-[#22D3EE]">/pyquotex_service/</code> (Python 3.12+ / Docker) with{' '}
-              <code className="font-mono text-[#F5B82E]">QUOTEX_EMAIL</code>,{' '}
-              <code className="font-mono text-[#F5B82E]">QUOTEX_PASSWORD</code>, and{' '}
-              <code className="font-mono text-[#F5B82E]">PYQUOTEX_API_TOKEN</code>. Then set{' '}
+              Ensure the standalone service in <code className="font-mono text-[#22D3EE]">/pyquotex_service/</code> is running with{' '}
+              <code className="font-mono text-[#F5B82E]">PYQUOTEX_API_TOKEN</code> and valid Quotex session secrets, and that{' '}
               <code className="font-mono text-[#22D3EE]">PYQUOTEX_ENABLED=true</code> and{' '}
-              <code className="font-mono text-[#22D3EE]">PYQUOTEX_SERVICE_URL</code> on this Node.js backend.
-              OTCFeed and Biquote on the main dashboard remain completely unaffected.
+              <code className="font-mono text-[#22D3EE]">PYQUOTEX_SERVICE_URL</code> are configured on the backend.
             </p>
           </section>
         )}
@@ -665,22 +721,10 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
           </section>
         )}
 
-        {/* Separate Market Category Controls (REAL vs OTC — never mixed) */}
+        {/* Instrument Feed Inspector Controls */}
         <section className="rounded-2xl border border-slate-800 bg-[#0B1220] p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                data-testid="tab-real-market"
-                onClick={() => handleSwitchMarketType('REAL')}
-                className={`px-4 py-2 rounded-xl text-xs font-extrabold tracking-wide border transition cursor-pointer ${
-                  marketType === 'REAL'
-                    ? 'border-[#22D3EE] bg-cyan-500/20 text-[#22D3EE]'
-                    : 'border-slate-700 bg-[#050912] text-slate-400 hover:text-white'
-                }`}
-              >
-                A. REAL MARKET ({realMarkets.length})
-              </button>
               <button
                 type="button"
                 data-testid="tab-otc-market"
@@ -691,30 +735,45 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
                     : 'border-slate-700 bg-[#050912] text-slate-400 hover:text-white'
                 }`}
               >
-                B. OTC MARKET ({otcMarkets.length})
+                OTC MARKET ({otcMarkets.length})
+              </button>
+              <button
+                type="button"
+                data-testid="tab-real-market"
+                onClick={() => handleSwitchMarketType('REAL')}
+                className={`px-4 py-2 rounded-xl text-xs font-extrabold tracking-wide border transition cursor-pointer ${
+                  marketType === 'REAL'
+                    ? 'border-[#22D3EE] bg-cyan-500/20 text-[#22D3EE]'
+                    : 'border-slate-700 bg-[#050912] text-slate-400 hover:text-white'
+                }`}
+              >
+                REAL MARKET ({realMarkets.length})
               </button>
             </div>
             <div className="text-[11px] font-mono text-slate-400">
-              {liveCatalogue ? 'Live Quotex Instrument List' : 'Preserved Reference Catalogue (Offline)'}
+              {liveCatalogue ? 'Live Quotex Instrument List' : 'Reference Catalogue (Offline)'}
             </div>
           </div>
+
+          {autoSwitchNotice && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-200">
+              {autoSwitchNotice}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <label className="space-y-1.5 block">
               <span className="text-xs font-semibold text-slate-300">
-                Selected {marketType === 'REAL' ? 'Real' : 'OTC'} Symbol
+                Inspect {marketType === 'REAL' ? 'Real' : 'OTC'} Symbol
               </span>
               <select
                 value={selectedSymbol}
-                onChange={(e) => {
-                  setSelectedSymbol(e.target.value);
-                  setEnginePreview(null);
-                }}
+                onChange={(e) => setSelectedSymbol(e.target.value)}
                 className="w-full rounded-xl border border-slate-700 bg-[#050912] px-3 py-2.5 text-sm font-mono text-white focus:outline-none focus:border-[#22D3EE]"
               >
                 {activeList.map((m) => (
                   <option key={m.symbol} value={m.symbol}>
-                    {m.name} ({m.symbol}){m.payout1m ? ` · ${m.payout1m}%` : ''}
+                    {m.isOpen ? '🟢 ' : '🔴 '}{m.name} ({m.symbol}){m.payout1m ? ` · ${m.payout1m}%` : ''}
                   </option>
                 ))}
               </select>
@@ -722,7 +781,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
 
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-slate-300">Timeframe Period (Seconds)</span>
-              <div className="grid grid-cols-6 gap-1.5">
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
                 {PYQUOTEX_SUPPORTED_PERIODS.map((period) => {
                   const tfLabel = PYQUOTEX_PERIOD_TO_TF[period].toUpperCase();
                   const active = selectedPeriod === period;
@@ -747,7 +806,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
           </div>
         </section>
 
-        {/* REQUIRED 11-FIELD DATA PROVIDER TEST PANEL */}
+        {/* Data Provider Diagnostics Panel */}
         <section
           aria-label="Data Provider Test Panel"
           className="rounded-2xl border border-slate-800 bg-[#0B1220] p-4 sm:p-5 space-y-4"
@@ -755,7 +814,7 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-extrabold uppercase tracking-wider text-white flex items-center gap-2">
               <Activity className="w-4 h-4 text-[#F5B82E]" />
-              Data Provider Test Panel
+              Data Provider Diagnostics
             </h2>
             <button
               type="button"
@@ -769,56 +828,46 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 font-mono">
-            <InfoCell label="1. Selected Market" value={selectedSymbol || '—'} accent="text-white" />
+            <InfoCell label="Selected Market" value={selectedSymbol || '—'} accent="text-white" />
             <InfoCell
-              label="2. Market Category"
+              label="Market Category"
               value={marketType === 'REAL' ? 'REAL MARKET' : 'OTC MARKET'}
               accent={marketType === 'REAL' ? 'text-[#22D3EE]' : 'text-[#F5B82E]'}
             />
-            <InfoCell label="3. Data Source" value="PyQuotex" accent="text-[#22D3EE]" />
+            <InfoCell label="Data Source" value="PyQuotex" accent="text-[#22D3EE]" />
             <InfoCell
-              label="4. Connection Status"
+              label="Connection Status"
               value={status?.status ?? 'LOADING'}
               accent={status?.connected ? 'text-[#16C784]' : 'text-[#EA3943]'}
             />
-            <InfoCell label="5. Last Update Time" value={formatUtc6(lastUpdateAt)} />
+            <InfoCell label="Last Update (UTC+6)" value={formatUtc6(lastUpdateAt)} />
             <InfoCell
-              label="6. Current Price"
+              label="Live Price"
               value={typeof currentPrice === 'number' ? currentPrice.toFixed(5) : '—'}
               accent="text-[#F5B82E]"
             />
             <InfoCell
-              label="7. Latest Candle OHLC & Volume"
+              label="Latest Candle OHLC"
               value={
                 latestCandle
-                  ? `O ${latestCandle.open.toFixed(5)} · H ${latestCandle.high.toFixed(5)} · L ${latestCandle.low.toFixed(5)} · C ${latestCandle.close.toFixed(5)} · Vol ${latestCandle.volume === null ? 'null' : latestCandle.volume}`
-                  : 'No live candle · Vol: null'
+                  ? `O ${latestCandle.open.toFixed(5)} · H ${latestCandle.high.toFixed(5)} · L ${latestCandle.low.toFixed(5)} · C ${latestCandle.close.toFixed(5)}`
+                  : 'No live candle'
               }
               wide
             />
+            <InfoCell label="Candle Start (UTC)" value={formatUtcIso(latestCandle?.candleStartTimestamp)} />
+            <InfoCell label="Candle Start (UTC+6)" value={formatUtc6(latestCandle?.candleStartTimestamp)} />
             <InfoCell
-              label="8. Candle Timestamp (UTC)"
-              value={formatUtcIso(latestCandle?.candleStartTimestamp)}
-            />
-            <InfoCell
-              label="Display Time (UTC+6)"
-              value={formatUtc6(latestCandle?.candleStartTimestamp)}
-            />
-            <InfoCell
-              label="9. Data Quality Status"
+              label="Data Quality"
               value={qualityStatus}
               accent={qualityStatus === 'VALID' ? 'text-[#16C784]' : 'text-amber-300'}
             />
-            <InfoCell
-              label="10. Historical Candle Count"
-              value={String(candleData?.candleCount ?? 0)}
-            />
+            <InfoCell label="Candle Count" value={String(candleData?.candleCount ?? 0)} />
           </div>
 
-          {/* 11. Timeframe Availability */}
           <div className="space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              11. Timeframe Availability
+              Timeframe Availability
             </div>
             <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 font-mono text-xs">
               {PYQUOTEX_SUPPORTED_PERIODS.map((p) => {
@@ -846,11 +895,11 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
           </div>
         </section>
 
-        {/* 11-Check Strict Validation Grid + Optional Sentiment + Engine Verification */}
+        {/* Validation Checklist + Optional Sentiment */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
           <section className="lg:col-span-2 rounded-2xl border border-slate-800 bg-[#0B1220] p-4 space-y-3">
             <h3 className="text-xs font-extrabold uppercase tracking-wider text-white">
-              Validation Checklist (Analysis Blocked Until Valid)
+              Feed Validation Checklist
             </h3>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {VALIDATION_LABELS.map(({ key, label }) => {
@@ -883,133 +932,76 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
             )}
           </section>
 
-          <section className="space-y-4">
-            {/* Optional Retail Sentiment (strictly separated from exchange volume) */}
-            <div className="rounded-2xl border border-slate-800 bg-[#0B1220] p-4 space-y-2.5">
-              <div className="text-xs font-extrabold uppercase tracking-wider text-white">
-                Optional Quotex Trader Sentiment
-              </div>
-              <p className="text-[11px] text-slate-400">
-                Retail trader positioning only — <strong className="text-slate-200">NOT</strong> exchange buyer/seller volume.
-              </p>
-              {sentimentData?.ok ? (
-                <div className="space-y-2 font-mono text-xs">
-                  <div className="flex justify-between">
-                    <span className="text-[#16C784]">Buy: {sentimentData.buyPct ?? '—'}%</span>
-                    <span className="text-[#EA3943]">Sell: {sentimentData.sellPct ?? '—'}%</span>
-                  </div>
-                  <div className="h-2.5 w-full rounded-full overflow-hidden bg-slate-800 flex">
-                    <div
-                      className="bg-[#16C784] h-full"
-                      style={{ width: `${sentimentData.buyPct ?? 0}%` }}
-                    />
-                    <div
-                      className="bg-[#EA3943] h-full"
-                      style={{ width: `${sentimentData.sellPct ?? 0}%` }}
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div className="text-xs font-mono text-slate-500">
-                  {sentimentData?.error ?? 'Unavailable while disconnected.'}
-                </div>
-              )}
+          <section className="rounded-2xl border border-slate-800 bg-[#0B1220] p-4 space-y-2.5">
+            <div className="text-xs font-extrabold uppercase tracking-wider text-white">
+              Quotex Trader Sentiment
             </div>
-
-            {/* Unmodified AI Engine Compatibility Check */}
-            <div className="rounded-2xl border border-slate-800 bg-[#0B1220] p-4 space-y-3">
-              <div className="text-xs font-extrabold uppercase tracking-wider text-white">
-                Existing AI Engine Verification
-              </div>
-              <p className="text-[11px] text-slate-400">
-                Runs validated PyQuotex candles read-only through the unmodified existing strategy engine.
-              </p>
-              <button
-                type="button"
-                disabled={previewLoading}
-                onClick={() => void handleAnalyzePreview()}
-                className="w-full rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/50 py-2 text-xs font-extrabold text-[#22D3EE] transition cursor-pointer"
-              >
-                {previewLoading ? 'Checking Engine...' : 'Verify Read-Only Engine Feed'}
-              </button>
-              {enginePreview && (
-                <div
-                  className={`rounded-xl border p-3 text-xs space-y-1 ${
-                    enginePreview.ok
-                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
-                      : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
-                  }`}
-                >
-                  {enginePreview.ok && enginePreview.analysis ? (
-                    <>
-                      <div className="font-bold">
-                        Accepted (Unmodified Engine · {enginePreview.analysis.strategyCount} strategies)
-                      </div>
-                      <div className="font-mono text-[11px]">
-                        Bias: {enginePreview.analysis.bias} · Confidence:{' '}
-                        {enginePreview.analysis.confidenceScore} · Setup:{' '}
-                        {enginePreview.analysis.setupType}
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="font-bold">Blocked ({enginePreview.qualityStatus ?? 'INVALID'})</div>
-                      <div className="text-[11px]">{enginePreview.error}</div>
-                    </>
-                  )}
+            <p className="text-[11px] text-slate-400">
+              Retail positioning only — <strong className="text-slate-200">NOT</strong> exchange volume.
+            </p>
+            {sentimentData?.ok ? (
+              <div className="space-y-2 font-mono text-xs pt-2">
+                <div className="flex justify-between">
+                  <span className="text-[#16C784]">Buy: {sentimentData.buyPct ?? '—'}%</span>
+                  <span className="text-[#EA3943]">Sell: {sentimentData.sellPct ?? '—'}%</span>
                 </div>
-              )}
-            </div>
+                <div className="h-2.5 w-full rounded-full overflow-hidden bg-slate-800 flex">
+                  <div className="bg-[#16C784] h-full" style={{ width: `${sentimentData.buyPct ?? 0}%` }} />
+                  <div className="bg-[#EA3943] h-full" style={{ width: `${sentimentData.sellPct ?? 0}%` }} />
+                </div>
+              </div>
+            ) : (
+              <div className="text-xs font-mono text-slate-500 pt-2">
+                {sentimentData?.error ?? 'Unavailable while disconnected.'}
+              </div>
+            )}
           </section>
         </div>
 
-        {/* Mini Candle Chart & Raw Normalized OHLC Table */}
+        {/* Raw Normalized OHLC Table */}
         <section className="rounded-2xl border border-slate-800 bg-[#0B1220] p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-extrabold uppercase tracking-wider text-white">
-              Normalized PyQuotex OHLC Candles ({chartCandles.length} shown)
+              Raw Normalized OHLC Candles ({tableCandles.length} shown)
             </h3>
             <span className="text-[11px] font-mono text-slate-400">
-              Volume returned as null if unavailable
+              Volume null when unavailable
             </span>
           </div>
 
-          {chartCandles.length === 0 ? (
+          {tableCandles.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-800 bg-[#050912] py-10 text-center text-xs text-slate-500 font-mono">
-              No live PyQuotex candles received yet. Missing candles are never fabricated.
+              No live candles received yet. Missing candles are never fabricated.
             </div>
           ) : (
-            <>
-              <MiniOhlcChart candles={chartCandles} />
-              <div className="overflow-x-auto max-h-64 rounded-xl border border-slate-800">
-                <table className="w-full text-left text-[11px] font-mono tabular-nums">
-                  <thead className="bg-[#050912] text-slate-400 sticky top-0">
-                    <tr>
-                      <th className="px-3 py-2">Start (UTC)</th>
-                      <th className="px-3 py-2">Open</th>
-                      <th className="px-3 py-2">High</th>
-                      <th className="px-3 py-2">Low</th>
-                      <th className="px-3 py-2">Close</th>
-                      <th className="px-3 py-2">Volume</th>
-                      <th className="px-3 py-2">Status</th>
+            <div className="overflow-x-auto max-h-72 rounded-xl border border-slate-800">
+              <table className="w-full text-left text-[11px] font-mono tabular-nums">
+                <thead className="bg-[#050912] text-slate-400 sticky top-0">
+                  <tr>
+                    <th className="px-3 py-2">Start (UTC)</th>
+                    <th className="px-3 py-2">Open</th>
+                    <th className="px-3 py-2">High</th>
+                    <th className="px-3 py-2">Low</th>
+                    <th className="px-3 py-2">Close</th>
+                    <th className="px-3 py-2">Volume</th>
+                    <th className="px-3 py-2">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {[...tableCandles].reverse().map((c) => (
+                    <tr key={c.time} className="hover:bg-slate-900/50">
+                      <td className="px-3 py-1.5 text-slate-300">{formatUtcIso(c.time)}</td>
+                      <td className="px-3 py-1.5">{c.open.toFixed(5)}</td>
+                      <td className="px-3 py-1.5 text-emerald-300">{c.high.toFixed(5)}</td>
+                      <td className="px-3 py-1.5 text-rose-300">{c.low.toFixed(5)}</td>
+                      <td className="px-3 py-1.5 font-bold">{c.close.toFixed(5)}</td>
+                      <td className="px-3 py-1.5 text-slate-500">{c.volume ?? 'null'}</td>
+                      <td className="px-3 py-1.5 text-cyan-300">{c.complete ? 'CLOSED' : 'LIVE'}</td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/70">
-                    {[...chartCandles].reverse().map((c) => (
-                      <tr key={c.time} className="hover:bg-slate-900/50">
-                        <td className="px-3 py-1.5 text-slate-300">{formatUtcIso(c.time)}</td>
-                        <td className="px-3 py-1.5">{c.open.toFixed(5)}</td>
-                        <td className="px-3 py-1.5 text-emerald-300">{c.high.toFixed(5)}</td>
-                        <td className="px-3 py-1.5 text-rose-300">{c.low.toFixed(5)}</td>
-                        <td className="px-3 py-1.5 font-bold">{c.close.toFixed(5)}</td>
-                        <td className="px-3 py-1.5 text-slate-500">{c.volume ?? 'null'}</td>
-                        <td className="px-3 py-1.5 text-cyan-300">{c.complete ? 'CLOSED' : 'LIVE'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </section>
       </main>
@@ -1038,45 +1030,6 @@ function InfoCell({
         {label}
       </div>
       <div className={`text-xs font-bold break-words ${accent}`}>{value}</div>
-    </div>
-  );
-}
-
-function MiniOhlcChart({ candles }: { candles: PyQuotexNormalizedCandle[] }) {
-  const width = 960;
-  const height = 220;
-  const pad = 14;
-  const minLow = Math.min(...candles.map((c) => c.low));
-  const maxHigh = Math.max(...candles.map((c) => c.high));
-  const span = Math.max(maxHigh - minLow, 1e-6);
-  const y = (price: number) => height - pad - ((price - minLow) / span) * (height - pad * 2);
-  const slot = (width - pad * 2) / Math.max(candles.length, 1);
-  const bodyW = Math.max(4, slot * 0.58);
-
-  return (
-    <div className="w-full rounded-xl border border-slate-800 bg-[#050912] p-2 overflow-hidden">
-      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-48 block">
-        {candles.map((c, idx) => {
-          const cx = pad + idx * slot + slot / 2;
-          const up = c.close >= c.open;
-          const color = up ? '#16C784' : '#EA3943';
-          const top = y(Math.max(c.open, c.close));
-          const bot = y(Math.min(c.open, c.close));
-          return (
-            <g key={c.time}>
-              <line x1={cx} y1={y(c.high)} x2={cx} y2={y(c.low)} stroke={color} strokeWidth="1.4" />
-              <rect
-                x={cx - bodyW / 2}
-                y={top}
-                width={bodyW}
-                height={Math.max(bot - top, 2)}
-                fill={color}
-                rx="1"
-              />
-            </g>
-          );
-        })}
-      </svg>
     </div>
   );
 }
