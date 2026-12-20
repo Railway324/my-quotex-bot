@@ -688,7 +688,8 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     }
   }, [selectedSymbols, focusedSymbol]);
 
-  // Background preloader: keeps candle charts warm for all 8 selected markets so switching is instant
+  // Background preloader: 1 calm sequential worker keeps candle charts warm for all 8 selected markets
+  // without starving the focused chart or choking Render's single PyQuotex socket
   useEffect(() => {
     if (!status?.connected || selectedSymbols.length === 0) return;
     let cancelled = false;
@@ -700,64 +701,58 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       const pendingTargets = targets.filter((sym) => {
         if (sym === focusedSymbolRef.current) return false;
         const cached = clientCandleCacheRef.current.get(`${sym}:${period}`);
-        return !cached || cached.candles.length === 0 || now - cached.fetchedAtMs > 10_000;
+        return !cached || cached.candles.length < 120 || now - cached.fetchedAtMs > 18_000;
       });
       if (pendingTargets.length === 0) return;
 
       preloadInFlightRef.current = true;
       try {
-        let cursor = 0;
-        const worker = async () => {
-          while (!cancelled) {
-            const idx = cursor++;
-            if (idx >= pendingTargets.length) break;
-            const sym = pendingTargets[idx];
-            if (sym === focusedSymbolRef.current) continue;
-            const inferredType: PyQuotexMarketType = sym.endsWith('_otc') ? 'OTC' : 'REAL';
-            const cacheKey = `${sym}:${period}`;
-            const existing = clientCandleCacheRef.current.get(cacheKey);
-            try {
-              const controller = new AbortController();
-              const timer = setTimeout(() => controller.abort(), 7000);
-              const res = await fetch(
-                `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=240${
-                  existing && existing.candles.length > 0 ? '' : '&backfill=1'
-                }`,
-                { cache: 'no-store', signal: controller.signal }
-              );
-              clearTimeout(timer);
-              if (!res.ok || cancelled) continue;
-              const data = (await res.json()) as {
-                candles?: PyQuotexNormalizedCandle[];
-                structure?: MarketStructureAnalysis;
-              };
-              const incoming = Array.isArray(data.candles) ? data.candles : [];
-              if (incoming.length === 0 || cancelled) continue;
-              const nextBars =
-                existing && existing.candles.length > 0
-                  ? mergePyQuotexCandles(existing.candles, incoming, period, {
-                      nowSec: Math.floor(Date.now() / 1000),
-                      limit: 260,
-                    })
-                  : incoming;
-              clientCandleCacheRef.current.set(cacheKey, {
-                candles: nextBars,
-                structure: data.structure ?? existing?.structure ?? null,
-                fetchedAtMs: Date.now(),
-              });
-            } catch {
-              // Ignore transient preload failure; next cycle retries cleanly
-            }
+        for (const sym of pendingTargets) {
+          if (cancelled || sym === focusedSymbolRef.current) continue;
+          const inferredType: PyQuotexMarketType = sym.endsWith('_otc') ? 'OTC' : 'REAL';
+          const cacheKey = `${sym}:${period}`;
+          const existing = clientCandleCacheRef.current.get(cacheKey);
+          const needsDeep = !existing || existing.candles.length < 120;
+          try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 8000);
+            const res = await fetch(
+              `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=240&fast=1${
+                needsDeep ? '&backfill=1' : ''
+              }`,
+              { cache: 'no-store', signal: controller.signal }
+            );
+            clearTimeout(timer);
+            if (!res.ok || cancelled) continue;
+            const data = (await res.json()) as {
+              candles?: PyQuotexNormalizedCandle[];
+              structure?: MarketStructureAnalysis;
+            };
+            const incoming = Array.isArray(data.candles) ? data.candles : [];
+            if (incoming.length === 0 || cancelled) continue;
+            const nextBars =
+              existing && existing.candles.length > 0
+                ? mergePyQuotexCandles(existing.candles, incoming, period, {
+                    nowSec: Math.floor(Date.now() / 1000),
+                    limit: 260,
+                  })
+                : incoming;
+            clientCandleCacheRef.current.set(cacheKey, {
+              candles: nextBars,
+              structure: data.structure ?? existing?.structure ?? null,
+              fetchedAtMs: Date.now(),
+            });
+          } catch {
+            // Ignore transient preload failure; next cycle retries cleanly
           }
-        };
-        await Promise.allSettled([worker(), worker()]);
+        }
       } finally {
         preloadInFlightRef.current = false;
       }
     };
 
     void preloadBatch();
-    const id = setInterval(() => void preloadBatch(), 15_000);
+    const id = setInterval(() => void preloadBatch(), 14_000);
     return () => {
       cancelled = true;
       clearInterval(id);
@@ -773,11 +768,15 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       }
       const chartKey = `${focusedSymbol}:${period}`;
       const inferredType: PyQuotexMarketType = focusedSymbol.endsWith('_otc') ? 'OTC' : 'REAL';
-      const hasCached = clientCandleCacheRef.current.has(chartKey);
+      const cachedEntry = clientCandleCacheRef.current.get(chartKey);
+      const hasCached = Boolean(cachedEntry && cachedEntry.candles.length > 0);
+      const needsDeepHistory = !cachedEntry || cachedEntry.candles.length < 120;
       if (!silent && !hasCached) setChartLoading(true);
       try {
         const res = await fetch(
-          `/api/pyquotex/candles?symbol=${encodeURIComponent(focusedSymbol)}&marketType=${inferredType}&period=${period}&limit=240${hasCached ? '' : '&backfill=1'}`,
+          `/api/pyquotex/candles?symbol=${encodeURIComponent(focusedSymbol)}&marketType=${inferredType}&period=${period}&limit=240&priority=high${
+            needsDeepHistory ? '&backfill=1' : ''
+          }${!hasCached ? '&fast=1' : ''}`,
           { cache: 'no-store' }
         );
         const data = (await res.json()) as {
@@ -865,7 +864,8 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     }
 
     void loadFocusedCandles(Boolean(cached));
-    const id = setInterval(() => void loadFocusedCandles(true), 8_000);
+    const pollMs = !cached || cached.candles.length < 120 ? 4_000 : 8_000;
+    const id = setInterval(() => void loadFocusedCandles(true), pollMs);
     return () => clearInterval(id);
   }, [focusedSymbol, period, loadFocusedCandles]);
 

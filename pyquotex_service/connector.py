@@ -673,7 +673,7 @@ class PyQuotexConnector:
 
             if needs_backfill:
                 loop_start = time.monotonic()
-                max_budget_sec = 10.0 if deep_history else 4.5
+                max_budget_sec = 8.0 if deep_history else 3.5
 
                 # 1. Try library's get_historical_candles when available and within timeout budget
                 if deep_history and hasattr(self._client, "get_historical_candles"):
@@ -681,7 +681,7 @@ class PyQuotexConnector:
                         hist_seconds = min(bounded_limit, 360) * period
                         raw_hist = await asyncio.wait_for(
                             self._client.get_historical_candles(symbol, hist_seconds, period),
-                            timeout=4.5,
+                            timeout=4.0,
                         )
                         hist_norm = normalize_candle_collection(
                             raw_hist,
@@ -698,8 +698,8 @@ class PyQuotexConnector:
                     except Exception:
                         pass
 
-                # 2. Bounded backward cursor stepping with moderate chunk span so Quotex doesn't clamp
-                max_chunks = 8 if deep_history else 4
+                # 2. Bounded backward cursor stepping with wider chunk span (up to 120 bars) for faster deep history
+                max_chunks = 6 if deep_history else 3
                 earliest_ts: Optional[int] = int(collected[0]["time"]) if collected else None
                 cursor_end = (earliest_ts - 1) if earliest_ts is not None else (now_sec - primary_count * period)
 
@@ -709,13 +709,13 @@ class PyQuotexConnector:
                     if (time.monotonic() - loop_start) >= max_budget_sec:
                         break
 
-                    remaining_needed = max(15, target_bars - len(collected))
-                    chunk_bars = min(40, remaining_needed)
+                    remaining_needed = max(20, target_bars - len(collected))
+                    chunk_bars = min(120, remaining_needed)
                     chunk_span_sec = chunk_bars * period
                     try:
                         extra_raw = await asyncio.wait_for(
                             self._client.get_candles(symbol, cursor_end, chunk_span_sec, period),
-                            timeout=3.0,
+                            timeout=2.8,
                         )
                     except Exception:
                         break

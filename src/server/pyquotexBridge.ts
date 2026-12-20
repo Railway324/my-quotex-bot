@@ -29,11 +29,13 @@ import { analyzeOtcMarket } from '../engine/strategies.ts';
 import { evaluateEnhancedOtcConfluence } from '../engine/otcCandlePatterns.ts';
 import { evaluateOtcBlueprintSnapshot } from '../engine/otcBlueprintEngine.ts';
 
-const REQUEST_TIMEOUT_MS = 12_000;
-const HISTORY_TIMEOUT_MS = 15_000;
-const MERGED_CACHE_TTL_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 9_000;
+const HISTORY_TIMEOUT_MS = 14_000;
+const MERGED_CACHE_TTL_MS = 12_000;
+const HIGH_PRIORITY_CACHE_TTL_MS = 4_000;
 const STALE_FALLBACK_MAX_MS = 180_000;
-const BACKFILL_COOLDOWN_MS = 20_000;
+const BACKFILL_COOLDOWN_MS = 25_000;
+const TARGET_CHART_CANDLES = 120;
 const MAX_UPSTREAM_CANDLE_CONCURRENCY = 2;
 const CANDLE_CACHE_FILE = path.resolve(process.cwd(), 'data', 'pyquotex-candle-cache.json');
 
@@ -156,27 +158,35 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     return cleared;
   };
 
-  let backfillInFlight = false;
+  const backfillInFlightKeys = new Set<string>();
   const inFlightMerged = new Map<
     string,
     Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }>
   >();
 
-  // Global semaphore so the single Python PyQuotex WebSocket is never flooded
+  // Global semaphore with priority lane so focused chart clicks always jump ahead of background scans
   let activeCandleFetches = 0;
-  const candleWaitQueue: Array<() => void> = [];
-  const acquireCandleSlot = async (): Promise<void> => {
+  const candleWaitQueue: Array<{ resolve: () => void; high: boolean }> = [];
+  const acquireCandleSlot = async (highPriority = false): Promise<void> => {
     if (activeCandleFetches < MAX_UPSTREAM_CANDLE_CONCURRENCY) {
       activeCandleFetches += 1;
       return;
     }
-    await new Promise<void>((resolve) => candleWaitQueue.push(resolve));
+    await new Promise<void>((resolve) => {
+      if (highPriority) {
+        const firstNormalIdx = candleWaitQueue.findIndex((item) => !item.high);
+        if (firstNormalIdx === -1) candleWaitQueue.push({ resolve, high: true });
+        else candleWaitQueue.splice(firstNormalIdx, 0, { resolve, high: true });
+      } else {
+        candleWaitQueue.push({ resolve, high: false });
+      }
+    });
     activeCandleFetches += 1;
   };
   const releaseCandleSlot = (): void => {
     activeCandleFetches = Math.max(0, activeCandleFetches - 1);
     const next = candleWaitQueue.shift();
-    if (next) next();
+    if (next) next.resolve();
   };
 
   function buildMergedPayload(
@@ -226,31 +236,104 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     };
   }
 
+  function scheduleBackgroundBackfill(
+    symbol: string,
+    marketType: PyQuotexMarketType,
+    period: number
+  ): void {
+    const cacheKey = `${symbol}:${marketType}:${period}`;
+    const nowMs = Date.now();
+    const cached = historyCache.get(cacheKey);
+    if (backfillInFlightKeys.has(cacheKey)) return;
+    if (cached && cached.candles.length >= TARGET_CHART_CANDLES) return;
+    if (cached && nowMs - cached.lastBackfillAttemptMs < BACKFILL_COOLDOWN_MS) return;
+
+    backfillInFlightKeys.add(cacheKey);
+    if (cached) {
+      cached.lastBackfillAttemptMs = nowMs;
+    }
+
+    void (async () => {
+      await acquireCandleSlot(false);
+      try {
+        const histQs = new URLSearchParams({
+          symbol,
+          marketType,
+          period: String(period),
+          limit: '240',
+        });
+        let upstream = await proxyJson(
+          `/api/pyquotex/candles/history?${histQs.toString()}`,
+          undefined,
+          HISTORY_TIMEOUT_MS
+        );
+        if (!upstream.ok || !Array.isArray(upstream.data.candles) || upstream.data.candles.length === 0) {
+          upstream = await proxyJson(
+            `/api/pyquotex/candles?${histQs.toString()}`,
+            undefined,
+            REQUEST_TIMEOUT_MS
+          );
+        }
+        if (!upstream.ok) return;
+
+        const rawList = Array.isArray(upstream.data.candles) ? upstream.data.candles : [];
+        const recvMs =
+          typeof upstream.data.receivedAtTimestamp === 'number'
+            ? upstream.data.receivedAtTimestamp
+            : Date.now();
+        const nowSec = Math.floor(recvMs / 1000);
+        const normalized = normalizePyQuotexCandles(rawList, period, { receivedAtMs: recvMs, nowSec });
+        if (normalized.length === 0) return;
+
+        const curCached = historyCache.get(cacheKey);
+        const merged = mergePyQuotexCandles(curCached?.candles ?? [], normalized, period, {
+          nowSec,
+          limit: 360,
+        });
+        if (merged.length > 0) {
+          historyCache.set(cacheKey, {
+            fetchedAtMs: merged.length >= TARGET_CHART_CANDLES ? Date.now() : (curCached?.fetchedAtMs ?? Date.now()),
+            updatedAtMs: Math.max(curCached?.updatedAtMs ?? 0, Date.now()),
+            lastBackfillAttemptMs: Date.now(),
+            candles: merged,
+            lastData: upstream.data,
+          });
+        }
+      } catch {
+        // Non-fatal background backfill; next chart poll can retry after cooldown
+      } finally {
+        backfillInFlightKeys.delete(cacheKey);
+        releaseCandleSlot();
+      }
+    })();
+  }
+
   async function fetchMergedCandles(
     symbol: string,
     marketType: PyQuotexMarketType,
     period: number,
     requestedLimit: number,
-    options?: { allowBackfill?: boolean; forceFresh?: boolean }
+    options?: { allowBackfill?: boolean; forceFresh?: boolean; highPriority?: boolean; fast?: boolean }
   ): Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
     const cacheKey = `${symbol}:${marketType}:${period}`;
     const nowMs = Date.now();
     const cached = historyCache.get(cacheKey);
     const forceFresh = Boolean(options?.forceFresh);
-    const wantsBackfill =
-      Boolean(options?.allowBackfill) &&
-      (!cached || cached.candles.length < 40) &&
-      !backfillInFlight &&
-      (!cached || nowMs - cached.lastBackfillAttemptMs > BACKFILL_COOLDOWN_MS);
+    const highPriority = Boolean(options?.highPriority);
+    const fast = Boolean(options?.fast);
+    const allowBackfill = Boolean(options?.allowBackfill);
+    const cacheTtl = highPriority ? HIGH_PRIORITY_CACHE_TTL_MS : MERGED_CACHE_TTL_MS;
 
-    // 1. Serve fresh cached candles immediately (unless chart requested deep backfill or settlement requested fresh=1)
+    // 1. Serve cached candles immediately (fast first paint!) and trigger deep backfill asynchronously if short
     if (
-      !wantsBackfill &&
       !forceFresh &&
       cached &&
-      cached.candles.length >= Math.min(requestedLimit, 20) &&
-      nowMs - cached.updatedAtMs < MERGED_CACHE_TTL_MS
+      cached.candles.length > 0 &&
+      (fast || nowMs - cached.updatedAtMs < cacheTtl)
     ) {
+      if (allowBackfill && cached.candles.length < TARGET_CHART_CANDLES) {
+        scheduleBackgroundBackfill(symbol, marketType, period);
+      }
       return buildMergedPayload(
         symbol,
         marketType,
@@ -264,36 +347,19 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
 
     // 2. Single-flight deduplication: share the exact in-flight upstream fetch
     const existing = inFlightMerged.get(cacheKey);
-    if (existing && !wantsBackfill && !forceFresh) {
+    if (existing && !forceFresh) {
       return existing;
     }
 
     const work = (async (): Promise<
       { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }
     > => {
-      await acquireCandleSlot();
-      let didAcquireBackfill = false;
+      await acquireCandleSlot(highPriority);
       try {
         const curCached = historyCache.get(cacheKey);
-        const startMs = Date.now();
-        let deepBackfill = false;
-        if (
-          Boolean(options?.allowBackfill) &&
-          (!curCached || curCached.candles.length < 40) &&
-          !backfillInFlight &&
-          (!curCached || startMs - curCached.lastBackfillAttemptMs > BACKFILL_COOLDOWN_MS)
-        ) {
-          deepBackfill = true;
-          backfillInFlight = true;
-          didAcquireBackfill = true;
-        }
-
-        // Fast settlement checks (forceFresh) only need recent candles; chart backfill uses 240
         const fetchLimit = forceFresh
           ? Math.min(Math.max(requestedLimit, 15), 60)
-          : deepBackfill
-          ? 240
-          : !curCached || startMs - curCached.fetchedAtMs > 180_000 || curCached.candles.length < 100
+          : !curCached || curCached.candles.length < TARGET_CHART_CANDLES
           ? 240
           : 80;
 
@@ -304,30 +370,14 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           limit: String(fetchLimit),
         });
 
-        let upstream: { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string };
-        let extraHistoryCandles: unknown[] = [];
-
-        if (deepBackfill) {
-          const histQs = new URLSearchParams({
-            symbol,
-            marketType,
-            period: String(period),
-            limit: '240',
-          });
-          // Prefer single deep /candles/history request (contains recent + backfilled history under one lock);
-          // if the remote service hasn't added /candles/history yet (404), fall back cleanly to /candles.
-          const histRes = await proxyJson(`/api/pyquotex/candles/history?${histQs.toString()}`, undefined, HISTORY_TIMEOUT_MS);
-          if (histRes.ok && Array.isArray(histRes.data.candles) && histRes.data.candles.length > 0) {
-            upstream = histRes;
-          } else {
-            upstream = await proxyJson(`/api/pyquotex/candles?${qs.toString()}`, undefined, REQUEST_TIMEOUT_MS);
-          }
-        } else {
-          upstream = await proxyJson(`/api/pyquotex/candles?${qs.toString()}`, undefined, REQUEST_TIMEOUT_MS);
-        }
+        // Fast primary fetch first so chart never stalls behind slow multi-chunk history stepping
+        const upstream = await proxyJson(
+          `/api/pyquotex/candles?${qs.toString()}`,
+          undefined,
+          REQUEST_TIMEOUT_MS
+        );
 
         if (!upstream.ok) {
-          // Safe fallback strictly to real recent cached bars (never for forceFresh settlement requests)
           if (
             !forceFresh &&
             curCached &&
@@ -348,13 +398,12 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         }
 
         const primaryRawList = Array.isArray(upstream.data.candles) ? upstream.data.candles : [];
-        const rawList = extraHistoryCandles.length > 0 ? [...extraHistoryCandles, ...primaryRawList] : primaryRawList;
         const recvMs =
           typeof upstream.data.receivedAtTimestamp === 'number'
             ? upstream.data.receivedAtTimestamp
             : Date.now();
         const nowSec = Math.floor(recvMs / 1000);
-        const normalized = normalizePyQuotexCandles(rawList, period, { receivedAtMs: recvMs, nowSec });
+        const normalized = normalizePyQuotexCandles(primaryRawList, period, { receivedAtMs: recvMs, nowSec });
 
         const merged = mergePyQuotexCandles(curCached?.candles ?? [], normalized, period, {
           nowSec,
@@ -363,12 +412,17 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
 
         if (merged.length > 0) {
           historyCache.set(cacheKey, {
-            fetchedAtMs: merged.length >= 40 ? Date.now() : (curCached?.fetchedAtMs ?? Date.now()),
+            fetchedAtMs: merged.length >= TARGET_CHART_CANDLES ? Date.now() : (curCached?.fetchedAtMs ?? Date.now()),
             updatedAtMs: Date.now(),
-            lastBackfillAttemptMs: deepBackfill ? Date.now() : (curCached?.lastBackfillAttemptMs ?? 0),
+            lastBackfillAttemptMs: curCached?.lastBackfillAttemptMs ?? 0,
             candles: merged,
             lastData: upstream.data,
           });
+        }
+
+        // Non-blocking deep history backfill whenever a market still has fewer than 120 bars
+        if (allowBackfill && merged.length < TARGET_CHART_CANDLES) {
+          scheduleBackgroundBackfill(symbol, marketType, period);
         }
 
         return buildMergedPayload(
@@ -381,7 +435,6 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           normalized.length
         );
       } finally {
-        if (didAcquireBackfill) backfillInFlight = false;
         releaseCandleSlot();
         inFlightMerged.delete(cacheKey);
       }
@@ -691,12 +744,14 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
 
     const allowBackfill = req.query.backfill === '1' || req.query.backfill === 'true';
     const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const highPriority = req.query.priority === 'high';
+    const fast = req.query.fast === '1' || req.query.fast === 'true';
     const upstream = await fetchMergedCandles(
       check.symbol,
       check.marketType,
       period,
       forceFresh ? Math.max(limit, 20) : Math.max(limit, 120),
-      { allowBackfill, forceFresh }
+      { allowBackfill, forceFresh, highPriority, fast }
     );
     if (!upstream.ok) {
       res.json({
