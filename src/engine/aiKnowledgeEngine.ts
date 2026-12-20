@@ -26,6 +26,7 @@ export interface KnowledgeStatBucket {
   directWins?: number;
   mtgWins?: number;
   lastUpdatedAtMs: number;
+  lastLossAtMs?: number;
 }
 
 export interface LossLessonEntry {
@@ -221,6 +222,8 @@ function normalizeBucket(raw: unknown, nowMs: number): KnowledgeStatBucket | nul
   const draws = safeInt(r.draws);
   const directWins = r.directWins !== undefined ? safeInt(r.directWins) : undefined;
   const mtgWins = r.mtgWins !== undefined ? safeInt(r.mtgWins) : undefined;
+  const lastLossAtMs =
+    typeof r.lastLossAtMs === 'number' && Number.isFinite(r.lastLossAtMs) ? r.lastLossAtMs : undefined;
   const total = wins + losses;
   return {
     wins,
@@ -230,6 +233,7 @@ function normalizeBucket(raw: unknown, nowMs: number): KnowledgeStatBucket | nul
     ...(directWins !== undefined ? { directWins } : {}),
     ...(mtgWins !== undefined ? { mtgWins } : {}),
     lastUpdatedAtMs: safeNum(r.lastUpdatedAtMs, nowMs),
+    ...(lastLossAtMs !== undefined ? { lastLossAtMs } : {}),
   };
 }
 
@@ -446,6 +450,7 @@ function updateBucket(
   const draws = base.draws + (outcome === 'DRAW' ? 1 : 0);
   const directWins = (base.directWins ?? 0) + (finalOutcome === 'DIRECT_WIN' ? 1 : 0);
   const mtgWins = (base.mtgWins ?? 0) + (finalOutcome === 'MTG_WIN' ? 1 : 0);
+  const lastLossAtMs = outcome === 'LOSS' ? Math.max(base.lastLossAtMs ?? 0, nowMs) : base.lastLossAtMs;
   const total = wins + losses;
   return {
     wins,
@@ -455,6 +460,7 @@ function updateBucket(
     mtgWins,
     winRate: total > 0 ? Math.round((wins / total) * 100) : 0,
     lastUpdatedAtMs: nowMs,
+    ...(typeof lastLossAtMs === 'number' ? { lastLossAtMs } : {}),
   };
 }
 
@@ -467,6 +473,7 @@ function mergeBucket(a: KnowledgeStatBucket | undefined, b: KnowledgeStatBucket 
   const draws = Math.max(a.draws, b.draws);
   const directWins = Math.max(a.directWins ?? 0, b.directWins ?? 0);
   const mtgWins = Math.max(a.mtgWins ?? 0, b.mtgWins ?? 0);
+  const maxLossTs = Math.max(a.lastLossAtMs ?? 0, b.lastLossAtMs ?? 0);
   const total = wins + losses;
   return {
     wins,
@@ -476,6 +483,7 @@ function mergeBucket(a: KnowledgeStatBucket | undefined, b: KnowledgeStatBucket 
     mtgWins,
     winRate: total > 0 ? Math.round((wins / total) * 100) : 0,
     lastUpdatedAtMs: Math.max(a.lastUpdatedAtMs, b.lastUpdatedAtMs),
+    ...(maxLossTs > 0 ? { lastLossAtMs: maxLossTs } : {}),
   };
 }
 
@@ -1254,6 +1262,7 @@ export interface KnowledgeRankedStat {
   total: number;
   winRate: number;
   lastUpdatedAtMs?: number;
+  lastLossAtMs?: number;
   cooldownMsLeft?: number;
   cooldownLabel?: string;
 }
@@ -1293,6 +1302,7 @@ function rankBuckets(
         total,
         winRate: total > 0 ? Math.round((b.wins / total) * 100) : 0,
         lastUpdatedAtMs: b.lastUpdatedAtMs,
+        lastLossAtMs: b.lastLossAtMs,
       };
     })
     .filter((item) => item.total > 0);
@@ -1309,10 +1319,11 @@ export function getAiKnowledgeInsights(
     .sort((a, b) => b.winRate - a.winRate || b.total - a.total)
     .slice(0, 4);
 
-  // Weak / Avoided setups only remain active for WEAK_TRAP_EXPIRY_MS (15 minutes)
+  // Weak / Avoided setups only remain active for WEAK_TRAP_EXPIRY_MS (15 minutes from last LOSS)
   const weakSetups = [...setupRanked]
     .map((x) => {
-      const expiresAt = (x.lastUpdatedAtMs ?? 0) + WEAK_TRAP_EXPIRY_MS;
+      const lastLossMs = x.lastLossAtMs ?? (x.losses > 0 ? x.lastUpdatedAtMs : 0);
+      const expiresAt = lastLossMs ? lastLossMs + WEAK_TRAP_EXPIRY_MS : 0;
       const msLeft = Math.max(0, expiresAt - nowMs);
       return {
         ...x,
@@ -1513,17 +1524,19 @@ export function evaluateAiKnowledgePlan(
       scoreDelta += 6;
       matchedReasons.push(`Strong zone ${zoneKey.replace('::', ' in ')} (${ztStat.winRate}% WR)`);
     } else if (ztStat.winRate <= 34) {
-      const zoneCooldownActive = nowMs - ztStat.lastUpdatedAtMs < WEAK_TRAP_EXPIRY_MS;
+      const zoneLossMs = ztStat.lastLossAtMs ?? (ztStat.losses > ztStat.wins ? ztStat.lastUpdatedAtMs : 0);
+      const zoneCooldownActive = zoneLossMs > 0 && nowMs - zoneLossMs < WEAK_TRAP_EXPIRY_MS;
+      const zeroWinZoneTrap = ztStat.wins === 0 && ztStat.losses >= 3;
       if (zoneCooldownActive) {
         avoid = true;
         avoidReason =
           avoidReason ??
           `AI Knowledge flagged ${zoneKey.replace('::', ' in ')} (${ztStat.winRate}% WR · ${formatCooldownLeft(
-            ztStat.lastUpdatedAtMs + WEAK_TRAP_EXPIRY_MS - nowMs
+            zoneLossMs + WEAK_TRAP_EXPIRY_MS - nowMs
           )})`;
-        scoreDelta -= 12;
+        scoreDelta -= zeroWinZoneTrap ? 16 : 12;
       } else {
-        scoreDelta -= 5;
+        scoreDelta -= zeroWinZoneTrap ? 12 : 5;
       }
       warningReasons.push(`Weak zone ${zoneKey.replace('::', ' in ')} (${ztStat.winRate}% WR)`);
     }
@@ -1600,7 +1613,9 @@ export function evaluateAiKnowledgePlan(
   });
 
   if (statsCheck.tier === 'LOW_RELIABILITY') {
-    const lastSetupOrSymLoss = setupStat?.lastUpdatedAtMs ?? symProf?.lastLossAtMs ?? symProf?.lastUpdatedAtMs ?? 0;
+    // Only use genuine loss timestamps; never treat a WIN's lastUpdatedAtMs as a loss cooldown trigger
+    const lastSetupOrSymLoss =
+      setupStat?.lastLossAtMs ?? symProf?.lastLossAtMs ?? (symProf && symProf.losses > 0 ? symProf.lastUpdatedAtMs : 0);
     const withinCooldown = lastSetupOrSymLoss > 0 && nowMs - lastSetupOrSymLoss < WEAK_TRAP_EXPIRY_MS;
     if (withinCooldown) {
       avoid = true;

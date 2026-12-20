@@ -27,8 +27,6 @@ export function ProfileView({ ctx }: { ctx: SharedViewContext }) {
     onChangeLanguage,
     marketType,
     onChangeMarketType,
-    signalMode,
-    onChangeSignalMode,
     mtgEnabled,
     onToggleMtg,
     aiKnowledge,
@@ -149,27 +147,20 @@ export function ProfileView({ ctx }: { ctx: SharedViewContext }) {
       <div className="grid grid-cols-1 lg:grid-cols-[1.35fr_0.9fr] gap-4">
         {/* Settings Menu Card */}
         <section className="rounded-2xl border border-slate-800/90 bg-[#0B1220] divide-y divide-slate-800/70 overflow-hidden">
-          {/* Signal Mode Toggle Row */}
-          <button
-            type="button"
-            onClick={() =>
-              onChangeSignalMode(signalMode === '1m' ? 'auto_ai' : '1m')
-            }
-            className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition cursor-pointer text-left"
-          >
+          {/* Signal Engine Mode Row (Auto AI Only) */}
+          <div className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <span className="w-9 h-9 rounded-xl bg-emerald-500/15 text-[#16C784] flex items-center justify-center shrink-0">
+              <span className="w-9 h-9 rounded-xl bg-indigo-500/15 text-indigo-300 flex items-center justify-center shrink-0">
                 <Zap className="w-4.5 h-4.5" />
               </span>
               <span className="text-sm font-semibold text-white truncate">{copy.signalModeRow}</span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-mono font-bold text-[#16C784]">
-                {signalMode === '1m' ? 'Every 1m' : 'Auto AI'}
+              <span className="rounded-full border border-indigo-400/40 bg-indigo-500/15 px-3 py-1 text-xs font-mono font-bold text-indigo-300">
+                Auto AI Only
               </span>
-              <ChevronRight className="w-4 h-4 text-slate-500" />
             </div>
-          </button>
+          </div>
 
           {/* Risk Management (1-Step MTG) */}
           <button

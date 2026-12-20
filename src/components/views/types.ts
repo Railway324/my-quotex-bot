@@ -70,7 +70,6 @@ export interface SharedViewContext {
   aiRunning: boolean;
   onToggleAiAuto: () => void;
   signalMode: SignalFrequencyMode;
-  onChangeSignalMode: (mode: SignalFrequencyMode) => void;
   mtgEnabled: boolean;
   onToggleMtg: () => void;
   scanResults: Record<string, MarketScanCandidate>;

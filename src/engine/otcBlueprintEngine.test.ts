@@ -290,7 +290,7 @@ test('evaluateOtcBlueprintSnapshot detects 5-group conflict and forces NO_TRADE'
   }
 });
 
-test('3 signal modes honor blueprint hard vetoes safely while preserving schedule guarantees', () => {
+test('Auto AI honors blueprint hard vetoes safely and picks clean aligned candidates', () => {
   const sessionStartMs = 1_700_000_040_000; // aligned cleanly to :00
 
   // 1) auto_ai skips candidates with blueprintHardVetoes
@@ -313,17 +313,17 @@ test('3 signal modes honor blueprint hard vetoes safely while preserving schedul
   });
   assert.equal(autoBlocked.action, 'WAIT');
 
-  // 2) 1m prefers blueprint-clean candidate over higher-rawConfidence vetoed candidate
+  // 2) auto_ai picks clean blueprint-confirmed candidate over vetoed higher-rawConfidence candidate
   const cleanCand = makeBaseCandidate({
     symbol: 'GBPUSD_otc',
     marketName: 'GBP/USD OTC',
-    rawConfidence: 76,
+    rawConfidence: 78,
     blueprintHardVetoes: [],
     blueprintDirection: 'CALL',
     blueprintAlignedGroups: 4,
     blueprintConflictScore: 0.1,
   });
-  const oneMinDecision = evaluateWallClockScheduler({
+  const autoPicked = evaluateWallClockScheduler({
     nowMs: preEntryAutoMs,
     sessionStartMs,
     selectedSymbols: ['EURUSD_otc', 'GBPUSD_otc'],
@@ -331,10 +331,10 @@ test('3 signal modes honor blueprint hard vetoes safely while preserving schedul
     signalsInCurrentBlock: 0,
     hasActivePendingSignal: false,
     existingSignalKeys: new Set(),
-    signalMode: '1m',
+    signalMode: 'auto_ai',
   });
-  assert.equal(oneMinDecision.action, 'PUBLISH_EVERY_1M');
-  assert.equal(oneMinDecision.candidate?.symbol, 'GBPUSD_otc');
+  assert.equal(autoPicked.action, 'PUBLISH_AUTO_AI');
+  assert.equal(autoPicked.candidate?.symbol, 'GBPUSD_otc');
 });
 
 test('pickTopEligibleMarkets selects first 8 open markets meeting >=77% payout', () => {

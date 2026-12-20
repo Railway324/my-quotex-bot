@@ -43,8 +43,6 @@ export interface AppCopy {
   analysisSummary: string;
   expandQuant: string;
   hideQuant: string;
-  modeEvery1m: string;
-  modeEvery1mDesc: string;
   modeAutoAi: string;
   modeAutoAiDesc: string;
   mtgLabel: string;
@@ -131,7 +129,7 @@ const EN_COPY: AppCopy = {
   feedOffline: 'Offline',
   autoSniperBadge: 'Auto High-Accuracy',
   autoSniperTitle: 'Super Sniper',
-  autoSniperMeta: '1s Feed · Every 1m · Auto AI · AI Knowledge',
+  autoSniperMeta: '1s Feed · Auto AI · AI Knowledge',
   viewDetails: 'View Details →',
   selectMarkets: 'Select Markets',
   selectMarketsHint: 'Only ≥77% payout markets stay selected (<77% auto-removed) · Tap name for chart',
@@ -153,10 +151,8 @@ const EN_COPY: AppCopy = {
   analysisSummary: 'Analysis Summary',
   expandQuant: 'Tap to inspect',
   hideQuant: 'Hide',
-  modeEvery1m: 'Every 1 Min',
-  modeEvery1mDesc: '1 signal per min after prior closes',
-  modeAutoAi: 'Auto AI',
-  modeAutoAiDesc: 'Continuous scan · fires on clean setup',
+  modeAutoAi: 'Auto AI Signal',
+  modeAutoAiDesc: 'Continuous scan · fires only on clean high-accuracy setups',
   mtgLabel: '1-Step MTG',
   startAiSignal: 'Start Ai auto Signal',
   stopAiSignal: 'Stop Ai auto Signal',
@@ -194,7 +190,7 @@ const EN_COPY: AppCopy = {
   localCache: 'Local Cache',
   retrySync: 'Retry Sync',
   accountActive: 'Verified Trader',
-  signalModeRow: 'Signal Strategy Mode',
+  signalModeRow: 'Signal Engine Mode',
   riskMgmtRow: 'Risk Management (MTG)',
   appSettingsRow: 'Market Feed & Language',
   consoleRow: 'PyQuotex System Console',
@@ -241,7 +237,7 @@ const BN_COPY: AppCopy = {
   feedOffline: 'অফলাইন',
   autoSniperBadge: 'অটো হাই-অ্যাকুরেসি',
   autoSniperTitle: 'সুপার স্নাইপার',
-  autoSniperMeta: '১সেঃ ফিড · ১মি · অটো AI · AI নলেজ',
+  autoSniperMeta: '১সেঃ ফিড · অটো AI · AI নলেজ',
   viewDetails: 'বিস্তারিত দেখুন →',
   selectMarkets: 'মার্কেট নির্বাচন',
   selectMarketsHint: '৭৭%+ পেআউট মার্কেট নির্বাচন করুন (<৭৭% অটো আনসিলেক্ট হবে) · নামে ট্যাপ করলে চার্ট খুলবে',
@@ -263,10 +259,8 @@ const BN_COPY: AppCopy = {
   analysisSummary: 'অ্যানালাইসিস সামারি',
   expandQuant: 'বিস্তারিত',
   hideQuant: 'লুকান',
-  modeEvery1m: 'প্রতি ১ মিনিটে',
-  modeEvery1mDesc: 'সিগন্যাল শেষ হলেই প্রতি মিনিটে ১টি',
-  modeAutoAi: 'অটো AI',
-  modeAutoAiDesc: 'সার্বক্ষণিক এআই · ভালো সেটাপে সিগন্যাল',
+  modeAutoAi: 'অটো AI সিগন্যাল',
+  modeAutoAiDesc: 'সার্বক্ষণিক এআই · নিখুঁত সেটাপে উচ্চ অ্যাকুরেসি সিগন্যাল',
   mtgLabel: '১-ধাপ MTG',
   startAiSignal: 'Ai auto Signal চালু করুন',
   stopAiSignal: 'Ai auto Signal বন্ধ করুন',
@@ -304,7 +298,7 @@ const BN_COPY: AppCopy = {
   localCache: 'লোকাল ক্যাশ',
   retrySync: 'রিট্রাই সিঙ্ক',
   accountActive: 'ভেরিফায়েড অ্যাকাউন্ট',
-  signalModeRow: 'সিগন্যাল মোড (১মি / অটো AI)',
+  signalModeRow: 'সিগন্যাল ইঞ্জিন (অটো AI)',
   riskMgmtRow: 'রিস্ক ম্যানেজমেন্ট (MTG)',
   appSettingsRow: 'মার্কেট ও ভাষা সেটিংস',
   consoleRow: 'সিস্টেম কনসোল (PyQuotex)',

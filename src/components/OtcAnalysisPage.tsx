@@ -47,8 +47,8 @@ import {
   hasPendingResultTimedOut,
   hasSignalSettledStateChanged,
   isSignalCyclePaused,
-  pickTopEligibleMarkets,
   resolveUnverifiablePendingSignal,
+  selectReplenishmentMarkets,
   settleOtcSignal,
   summarizeAccountPerformance,
   type MarketScanCandidate,
@@ -57,7 +57,6 @@ import {
   clearUserSignalsInCloud,
   loadAiKnowledgeWithStatus,
   loadUserPreferences,
-  normalizeSignalMode,
   readLocalAiKnowledge,
   readLocalPreferences,
   readLocalSignalCache,
@@ -105,9 +104,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   const [language, setLanguage] = useState<AppLanguage>(
     initialPrefs?.language === 'bn' ? 'bn' : 'en'
   );
-  const [signalMode, setSignalMode] = useState<SignalFrequencyMode>(() =>
-    normalizeSignalMode(initialPrefs?.signalMode)
-  );
+  const signalMode: SignalFrequencyMode = 'auto_ai';
   const [status, setStatus] = useState<StatusPayload | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [marketType, setMarketType] = useState<PyQuotexMarketType>(
@@ -144,7 +141,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     >
   >(new Map());
 
-  // AI Auto Signal state (supports '1m' and 'auto_ai')
+  // Auto AI Signal state
   const [aiRunning, setAiRunning] = useState(false);
   const [sessionStartMs, setSessionStartMs] = useState<number | null>(null);
   const [mtgEnabled, setMtgEnabled] = useState(() =>
@@ -161,12 +158,12 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   const sessionStartRef = useRef<number | null>(null);
   const lastBlockIdRef = useRef<number>(-1);
   const scanResultsRef = useRef<Record<string, MarketScanCandidate>>({});
+  const scanTimestampBySymbolRef = useRef<Map<string, number>>(new Map());
   const signalsRef = useRef<SavedOtcSignal[]>([]);
   const selectedSymbolsRef = useRef<string[]>([]);
   const focusedSymbolRef = useRef<string>('');
   const candlesRef = useRef<PyQuotexNormalizedCandle[]>([]);
   const mtgEnabledRef = useRef<boolean>(true);
-  const signalModeRef = useRef<SignalFrequencyMode>(signalMode);
   const languageRef = useRef<AppLanguage>(language);
   const livePriceRef = useRef<number | null>(null);
   const marketBySymbolRef = useRef<Map<string, PyQuotexMarketItem>>(new Map());
@@ -230,10 +227,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   useEffect(() => {
     mtgEnabledRef.current = mtgEnabled;
   }, [mtgEnabled]);
-
-  useEffect(() => {
-    signalModeRef.current = signalMode;
-  }, [signalMode]);
 
   useEffect(() => {
     languageRef.current = language;
@@ -396,9 +389,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         if (typeof prefs.mtgEnabled === 'boolean') {
           setMtgEnabled(prefs.mtgEnabled);
         }
-        if (prefs.signalMode) {
-          setSignalMode(normalizeSignalMode(prefs.signalMode));
-        }
         if (prefs.language === 'en' || prefs.language === 'bn') {
           setLanguage(prefs.language);
         }
@@ -424,13 +414,23 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         period,
         marketType,
         mtgEnabled,
-        signalMode,
+        signalMode: 'auto_ai',
         language,
         bankroll,
       });
     }, 300);
     return () => clearTimeout(id);
-  }, [user.uid, focusedSymbol, period, marketType, mtgEnabled, signalMode, language, bankroll]);
+  }, [user.uid, focusedSymbol, period, marketType, mtgEnabled, language, bankroll]);
+
+  const getCooldownUntilMap = useCallback((): Record<string, number | undefined> => {
+    const out: Record<string, number | undefined> = {};
+    for (const [sym, prof] of Object.entries(aiKnowledgeRef.current.symbolProfiles)) {
+      if (typeof prof.marketCooldownUntilMs === 'number' && prof.marketCooldownUntilMs > 0) {
+        out[sym] = prof.marketCooldownUntilMs;
+      }
+    }
+    return out;
+  }, []);
 
   // Poll PyQuotex status and live markets catalogue + enforce auto-deselect < 77% payout
   const fetchStatusAndMarkets = useCallback(async () => {
@@ -461,17 +461,32 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
             MIN_PAYOUT_THRESHOLD
           );
           if (dropped.length > 0) {
-            setSelectedSymbols(kept);
-            selectedSymbolsRef.current = kept;
+            const activePool = marketTypeRef.current === 'OTC' ? nextOtc : nextReal;
+            const nextSelected = aiRunningRef.current
+              ? selectReplenishmentMarkets(
+                  activePool.length > 0 ? activePool : combinedPool,
+                  kept,
+                  getCooldownUntilMap(),
+                  Date.now(),
+                  Math.max(AUTO_RESELECT_MARKET_COUNT, kept.length),
+                  MIN_PAYOUT_THRESHOLD
+                )
+              : kept;
+            setSelectedSymbols(nextSelected);
+            selectedSymbolsRef.current = nextSelected;
             const droppedNames = dropped.map((d) => d.name).slice(0, 3).join(', ');
-            setScanNote(`Auto-deselected (<77% / Closed): ${droppedNames}`);
+            setScanNote(
+              aiRunningRef.current
+                ? `Auto-swapped (<77% / Closed): ${droppedNames}`
+                : `Auto-deselected (<77% / Closed): ${droppedNames}`
+            );
           }
         }
       }
     } catch {
       // Keep last known market list on transient blip
     }
-  }, []);
+  }, [getCooldownUntilMap]);
 
   useEffect(() => {
     void fetchStatusAndMarkets();
@@ -502,13 +517,16 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
       try {
         const previewCtrl = new AbortController();
-        const previewTimer = setTimeout(() => previewCtrl.abort(), 10_000);
+        const previewTimer = setTimeout(() => previewCtrl.abort(), 15_000);
         const previewRes = await fetch(
           `/api/pyquotex/analyze-preview?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&minConfidence=64&payout=${encodeURIComponent(String(payout))}`,
           { cache: 'no-store', signal: previewCtrl.signal }
         ).finally(() => clearTimeout(previewTimer));
         const data = (await previewRes.json().catch(() => null)) as PreviewResponse | null;
         if (!previewRes.ok || !data?.ok || !data.analysis || !data.structure) {
+          if (aiRunningRef.current) {
+            return { cand: null, error: data?.error ?? 'Warming candle history' };
+          }
           const fbCtrl = new AbortController();
           const fbTimer = setTimeout(() => fbCtrl.abort(), 4_000);
           const cRes = await fetch(
@@ -643,7 +661,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           snrZone,
           trendContext,
           volatilityRegime,
-          mode: signalModeRef.current === '1m' ? 'EVERY_1M' : 'AUTO_AI',
+          mode: 'AUTO_AI',
           entryTimeSec: targetEntrySec,
           payoutPct: payout,
           nowMs: nowMsForPlan,
@@ -1286,13 +1304,21 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       if (recentResultTimerRef.current) clearTimeout(recentResultTimerRef.current);
       setRecentSettledSignal(settled);
       const isUnverified = Boolean(settled.resultUnverified);
-      const holdUntil = Date.now() + (isUnverified ? 1200 : 2500);
+      const nowTriggerMs = Date.now();
+      const holdUntil = nowTriggerMs + (isUnverified ? 1200 : 2500);
       resultResumeAtMsRef.current = holdUntil;
       setResultResumeAtMs(holdUntil);
 
-      // Auto-select the first 8 eligible markets and restart analysis timer from 00:00 in every mode
+      // Select top eligible non-cooldown markets (automatically excludes any market on 15m loss cooldown)
       const activePool = marketTypeRef.current === 'OTC' ? otcMarketsRef.current : realMarketsRef.current;
-      const top8 = pickTopEligibleMarkets(activePool, AUTO_RESELECT_MARKET_COUNT, MIN_PAYOUT_THRESHOLD);
+      const top8 = selectReplenishmentMarkets(
+        activePool,
+        [],
+        getCooldownUntilMap(),
+        nowTriggerMs,
+        AUTO_RESELECT_MARKET_COUNT,
+        MIN_PAYOUT_THRESHOLD
+      );
       if (top8.length > 0) {
         selectedSymbolsRef.current = top8;
         setSelectedSymbols(top8);
@@ -1494,166 +1520,175 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       cancelled = true;
       clearInterval(id);
     };
-  }, [status?.connected, persistSignal]);
+  }, [status?.connected, persistSignal, getCooldownUntilMap]);
 
-  // Ai auto Signal parallel scanner + strictly separated 3-mode scheduler (pauses completely during any active signal/MTG)
+  // Auto AI parallel scanner + fault-tolerant scheduler (pauses completely during active signal/MTG)
   useEffect(() => {
     if (!aiRunning) {
       return;
     }
 
     const token = ++aiRunTokenRef.current;
-    const MAX_PARALLEL_SCANS = 1;
+    const MAX_PARALLEL_SCANS = 2;
+    const STALE_SCAN_AGE_MS = 75_000;
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     let lastBatchReady = 0;
     let lastBatchError: string | null = null;
 
     const evaluateAndMaybePublish = async (targets: string[]) => {
       if (aiRunTokenRef.current !== token || publishLockRef.current || targets.length === 0) return;
-      const now = Date.now();
-      const activeStart = sessionStartRef.current ?? now;
-      const modeNow = signalModeRef.current;
-      const win = computeWallClockTenMinWindow(now, activeStart);
+      try {
+        const now = Date.now();
+        const activeStart = sessionStartRef.current ?? now;
+        const win = computeWallClockTenMinWindow(now, activeStart);
 
-      if (win.blockId !== lastBlockIdRef.current) {
-        lastBlockIdRef.current = win.blockId;
-      }
+        if (win.blockId !== lastBlockIdRef.current) {
+          lastBlockIdRef.current = win.blockId;
+        }
 
-      const signalsInCurrentBlock = signalsRef.current.filter(
-        (s) => s.createdAtMs >= win.blockStartMs && s.createdAtMs < win.blockEndMs
-      ).length;
-      const activePendingCandidate = signalsRef.current.find((s) => s.finalOutcome === 'PENDING') ?? null;
-      const nowSecForPending = Math.floor(now / 1000);
-      if (activePendingCandidate && hasPendingResultTimedOut(activePendingCandidate, nowSecForPending)) {
-        const released = resolveUnverifiablePendingSignal(activePendingCandidate, nowSecForPending);
-        resultResumeAtMsRef.current = null;
-        setResultResumeAtMs(null);
-        void persistSignal(released);
-      }
-      const activePendingObj =
-        activePendingCandidate && !hasPendingResultTimedOut(activePendingCandidate, nowSecForPending)
-          ? activePendingCandidate
-          : null;
-      const hasActivePendingSignal = Boolean(activePendingObj);
-      const resultCooldownActive =
-        !hasActivePendingSignal &&
-        typeof resultResumeAtMsRef.current === 'number' &&
-        now < resultResumeAtMsRef.current;
-      const hasSignalForTargetMinute = signalsRef.current.some(
-        (s) => s.entryTimeSec === win.targetEntryTimeSec && s.createdAtMs >= activeStart
-      );
-      const existingSignalKeys = new Set(signalsRef.current.map((s) => `${s.symbol}:${s.entryTimeSec}`));
-
-      const poolCandidates = targets
-        .map((s) => scanResultsRef.current[s])
-        .filter((x): x is MarketScanCandidate => Boolean(x));
-
-      const decision = evaluateWallClockScheduler({
-        nowMs: now,
-        selectedSymbols: targets,
-        candidates: poolCandidates,
-        signalsInCurrentBlock,
-        hasActivePendingSignal,
-        resultCooldownActive,
-        hasSignalForTargetMinute,
-        existingSignalKeys,
-        sessionStartMs: activeStart,
-        signalMode: modeNow,
-      });
-
-      const curBankrollStatus = getBankrollSessionStatus(bankrollRef.current);
-      if (!curBankrollStatus.canTrade) {
-        aiRunTokenRef.current += 1;
-        sessionStartRef.current = null;
-        setSessionStartMs(null);
-        setAiRunning(false);
-        aiRunningRef.current = false;
-        setScanNote(
-          curBankrollStatus.stopReason === 'TARGET_REACHED'
-            ? languageRef.current === 'bn'
-              ? 'টার্গেট প্রফিট পূরণ হয়েছে · সিগন্যাল বন্ধ।'
-              : 'Target Profit completed · Bot signals stopped.'
-            : curBankrollStatus.stopReason === 'STOP_LOSS_HIT'
-            ? languageRef.current === 'bn'
-              ? 'স্টপ লস (SL) সীমা পূর্ণ হয়েছে · সিগন্যাল বন্ধ।'
-              : 'Stop Loss limit reached · Bot signals stopped.'
-            : languageRef.current === 'bn'
-            ? 'ব্যালেন্স $1.00 এর কম · সিগন্যাল বন্ধ।'
-            : 'Balance below $1.00 minimum per signal.'
-        );
-        return;
-      }
-
-      if (
-        !hasActivePendingSignal &&
-        !resultCooldownActive &&
-        (decision.action === 'PUBLISH_EVERY_1M' || decision.action === 'PUBLISH_AUTO_AI') &&
-        decision.candidate
-      ) {
-        publishLockRef.current = true;
-        try {
-          const recMode: SavedOtcSignal['mode'] =
-            decision.action === 'PUBLISH_EVERY_1M' ? 'EVERY_1M' : 'AUTO_AI';
-          const stakeDecision = computeAiTradeStake({
-            bankroll: bankrollRef.current,
-            candidate: decision.candidate,
-            mtgEnabled: mtgEnabledRef.current,
-            aiKnowledge: aiKnowledgeRef.current,
-          });
-          const newSignal = createOtcSignalRecord(
-            decision.candidate,
-            recMode,
-            decision.entryTimeSec,
-            mtgEnabledRef.current,
-            now,
-            {
-              stakeAmount: stakeDecision.stakeAmount,
-              mtgStakeAmount: stakeDecision.mtgStakeAmount,
-              stakeTier: stakeDecision.tier,
-              stakeRationale: stakeDecision.rationale,
-            }
-          );
-          setRecentSettledSignal(null);
+        const signalsInCurrentBlock = signalsRef.current.filter(
+          (s) => s.createdAtMs >= win.blockStartMs && s.createdAtMs < win.blockEndMs
+        ).length;
+        const activePendingCandidate = signalsRef.current.find((s) => s.finalOutcome === 'PENDING') ?? null;
+        const nowSecForPending = Math.floor(now / 1000);
+        if (activePendingCandidate && hasPendingResultTimedOut(activePendingCandidate, nowSecForPending)) {
+          const released = resolveUnverifiablePendingSignal(activePendingCandidate, nowSecForPending);
           resultResumeAtMsRef.current = null;
           setResultResumeAtMs(null);
-          // Immediately bring the active signal's market chart to the top
-          lastAutoFocusedSignalIdRef.current = newSignal.id;
-          focusedSymbolRef.current = newSignal.symbol;
-          setFocusedSymbol(newSignal.symbol);
+          void persistSignal(released);
+        }
+        const activePendingObj =
+          activePendingCandidate && !hasPendingResultTimedOut(activePendingCandidate, nowSecForPending)
+            ? activePendingCandidate
+            : null;
+        const hasActivePendingSignal = Boolean(activePendingObj);
+        if (typeof resultResumeAtMsRef.current === 'number' && now >= resultResumeAtMsRef.current) {
+          resultResumeAtMsRef.current = null;
+          setResultResumeAtMs(null);
+        }
+        const resultCooldownActive =
+          !hasActivePendingSignal &&
+          typeof resultResumeAtMsRef.current === 'number' &&
+          now < resultResumeAtMsRef.current;
+        const hasSignalForTargetMinute = signalsRef.current.some(
+          (s) => s.entryTimeSec === win.targetEntryTimeSec && s.createdAtMs >= activeStart
+        );
+        const existingSignalKeys = new Set(signalsRef.current.map((s) => `${s.symbol}:${s.entryTimeSec}`));
+
+        const poolCandidates = targets
+          .map((s) => {
+            const ts = scanTimestampBySymbolRef.current.get(s) ?? now;
+            if (now - ts > STALE_SCAN_AGE_MS) return undefined;
+            return scanResultsRef.current[s];
+          })
+          .filter((x): x is MarketScanCandidate => Boolean(x));
+
+        const decision = evaluateWallClockScheduler({
+          nowMs: now,
+          selectedSymbols: targets,
+          candidates: poolCandidates,
+          signalsInCurrentBlock,
+          hasActivePendingSignal,
+          resultCooldownActive,
+          hasSignalForTargetMinute,
+          existingSignalKeys,
+          sessionStartMs: activeStart,
+          signalMode: 'auto_ai',
+        });
+
+        const curBankrollStatus = getBankrollSessionStatus(bankrollRef.current);
+        if (!curBankrollStatus.canTrade) {
+          aiRunTokenRef.current += 1;
+          sessionStartRef.current = null;
+          setSessionStartMs(null);
+          setAiRunning(false);
+          aiRunningRef.current = false;
+          setScanNote(
+            curBankrollStatus.stopReason === 'TARGET_REACHED'
+              ? languageRef.current === 'bn'
+                ? 'টার্গেট প্রফিট পূরণ হয়েছে · সিগন্যাল বন্ধ।'
+                : 'Target Profit completed · Bot signals stopped.'
+              : curBankrollStatus.stopReason === 'STOP_LOSS_HIT'
+              ? languageRef.current === 'bn'
+                ? 'স্টপ লস (SL) সীমা পূর্ণ হয়েছে · সিগন্যাল বন্ধ।'
+                : 'Stop Loss limit reached · Bot signals stopped.'
+              : languageRef.current === 'bn'
+              ? 'ব্যালেন্স $1.00 এর কম · সিগন্যাল বন্ধ।'
+              : 'Balance below $1.00 minimum per signal.'
+          );
+          return;
+        }
+
+        if (
+          !hasActivePendingSignal &&
+          !resultCooldownActive &&
+          decision.action === 'PUBLISH_AUTO_AI' &&
+          decision.candidate
+        ) {
+          publishLockRef.current = true;
+          try {
+            const stakeDecision = computeAiTradeStake({
+              bankroll: bankrollRef.current,
+              candidate: decision.candidate,
+              mtgEnabled: mtgEnabledRef.current,
+              aiKnowledge: aiKnowledgeRef.current,
+            });
+            const newSignal = createOtcSignalRecord(
+              decision.candidate,
+              'AUTO_AI',
+              decision.entryTimeSec,
+              mtgEnabledRef.current,
+              now,
+              {
+                stakeAmount: stakeDecision.stakeAmount,
+                mtgStakeAmount: stakeDecision.mtgStakeAmount,
+                stakeTier: stakeDecision.tier,
+                stakeRationale: stakeDecision.rationale,
+              }
+            );
+            setRecentSettledSignal(null);
+            resultResumeAtMsRef.current = null;
+            setResultResumeAtMs(null);
+            lastAutoFocusedSignalIdRef.current = newSignal.id;
+            focusedSymbolRef.current = newSignal.symbol;
+            setFocusedSymbol(newSignal.symbol);
+            setScanNote(
+              languageRef.current === 'bn'
+                ? `${newSignal.marketName} সিগন্যাল চলমান ($${stakeDecision.stakeAmount}) · রেজাল্ট না আসা পর্যন্ত অ্যানালাইসিস বন্ধ`
+                : `Signal active (${newSignal.marketName} · $${stakeDecision.stakeAmount} stake) · Paused until result`
+            );
+            signalsRef.current = [newSignal, ...signalsRef.current.filter((item) => item.id !== newSignal.id)];
+            await persistSignal(newSignal);
+          } finally {
+            publishLockRef.current = false;
+          }
+        } else if (hasActivePendingSignal && activePendingObj) {
           setScanNote(
             languageRef.current === 'bn'
-              ? `${newSignal.marketName} সিগন্যাল চলমান ($${stakeDecision.stakeAmount}) · রেজাল্ট না আসা পর্যন্ত অ্যানালাইসিস বন্ধ`
-              : `Signal active (${newSignal.marketName} · $${stakeDecision.stakeAmount} stake) · Paused until result`
+              ? `${activePendingObj.marketName} সিগন্যাল চলমান · রেজাল্ট না আসা পর্যন্ত অ্যানালাইসিস বন্ধ`
+              : `Signal active (${activePendingObj.marketName}) · Analysis paused until result settles...`
           );
-          signalsRef.current = [newSignal, ...signalsRef.current.filter((item) => item.id !== newSignal.id)];
-          await persistSignal(newSignal);
-        } finally {
-          publishLockRef.current = false;
+        } else if (resultCooldownActive) {
+          setScanNote(
+            languageRef.current === 'bn'
+              ? `রেজাল্ট এসেছে · প্রথম ${targets.length}টি মার্কেট সিলেক্ট, সময় ০ থেকে শুরু হচ্ছে...`
+              : `Result settled · Top ${targets.length} markets selected · Restarting from 00:00...`
+          );
+        } else if (poolCandidates.length === 0) {
+          setScanNote(
+            lastBatchError
+              ? `Waiting for live candle feed (${lastBatchError})`
+              : `Analyzing ${targets.length} selected markets together...`
+          );
+        } else {
+          setScanNote(
+            lastBatchReady > 0
+              ? `${decision.reason} (${lastBatchReady}/${targets.length})`
+              : decision.reason
+          );
         }
-      } else if (hasActivePendingSignal && activePendingObj) {
-        setScanNote(
-          languageRef.current === 'bn'
-            ? `${activePendingObj.marketName} সিগন্যাল চলমান · রেজাল্ট না আসা পর্যন্ত অ্যানালাইসিস বন্ধ`
-            : `Signal active (${activePendingObj.marketName}) · Analysis paused until result settles...`
-        );
-      } else if (resultCooldownActive) {
-        setScanNote(
-          languageRef.current === 'bn'
-            ? `রেজাল্ট এসেছে · প্রথম ${targets.length}টি মার্কেট সিলেক্ট, সময় ০ থেকে শুরু হচ্ছে...`
-            : `Result settled · Top ${targets.length} markets selected · Restarting from 00:00...`
-        );
-      } else if (poolCandidates.length === 0) {
-        setScanNote(
-          lastBatchError
-            ? `Waiting for live candle feed (${lastBatchError})`
-            : `Analyzing ${targets.length} selected markets together...`
-        );
-      } else {
-        setScanNote(
-          lastBatchReady > 0
-            ? `${decision.reason} (${lastBatchReady}/${targets.length})`
-            : decision.reason
-        );
+      } catch {
+        publishLockRef.current = false;
       }
     };
 
@@ -1663,74 +1698,139 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
     const runLoop = async () => {
       while (aiRunTokenRef.current === token) {
-        const targets = selectedSymbolsRef.current.slice();
-        if (targets.length === 0) {
-          setScanNote('Select at least 1 market (≥77% payout) in Signals to begin.');
-          await sleep(1200);
-          continue;
-        }
-
-        // Strict pause while active signal, MTG step, or 2.5s post-result display is active
-        if (isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)) {
-          await evaluateAndMaybePublish(targets);
-          await sleep(800);
-          continue;
-        }
-
-        const scanTargets = targets;
-
-        const batchResults: Record<string, MarketScanCandidate> = {};
-        let batchErr: string | null = null;
-        let cursor = 0;
-        const workerCount = Math.min(MAX_PARALLEL_SCANS, Math.max(1, scanTargets.length));
-        const workers = Array.from({ length: workerCount }, async () => {
-          while (
-            aiRunTokenRef.current === token &&
-            !isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)
-          ) {
-            const idx = cursor;
-            cursor += 1;
-            if (idx >= scanTargets.length) break;
-            const sym = scanTargets[idx];
-            const res = await scanSingleMarket(sym);
-            if (
-              aiRunTokenRef.current !== token ||
-              isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)
-            ) {
-              break;
-            }
-            if (res.cand) {
-              batchResults[sym] = res.cand;
-              const mergedSingle = { ...scanResultsRef.current, [sym]: res.cand };
-              scanResultsRef.current = mergedSingle;
-              setScanResults(mergedSingle);
-              lastBatchReady = Object.keys(batchResults).length;
-              lastBatchError = null;
-              if (new Date().getSeconds() >= 50) {
-                await evaluateAndMaybePublish(targets);
+        try {
+          let targets = selectedSymbolsRef.current.slice();
+          const activePool =
+            marketTypeRef.current === 'OTC' ? otcMarketsRef.current : realMarketsRef.current;
+          if (activePool.length > 0 && targets.length > 0) {
+            const cooldownMap = getCooldownUntilMap();
+            const nowLoopMs = Date.now();
+            const hasCooledTarget = targets.some((sym) => {
+              const until = cooldownMap[sym];
+              return typeof until === 'number' && until > nowLoopMs;
+            });
+            if (hasCooledTarget) {
+              const replenished = selectReplenishmentMarkets(
+                activePool,
+                targets,
+                cooldownMap,
+                nowLoopMs,
+                Math.max(AUTO_RESELECT_MARKET_COUNT, targets.length),
+                MIN_PAYOUT_THRESHOLD
+              );
+              if (
+                replenished.length > 0 &&
+                (replenished.length !== targets.length ||
+                  replenished.some((s, i) => s !== targets[i]))
+              ) {
+                selectedSymbolsRef.current = replenished;
+                setSelectedSymbols(replenished);
+                targets = replenished;
               }
-            } else if (res.error && !batchErr) {
-              batchErr = res.error;
             }
           }
-        });
 
-        await Promise.allSettled(workers);
-        if (aiRunTokenRef.current !== token) break;
+          if (targets.length === 0) {
+            setScanNote('Select at least 1 market (≥77% payout) in Signals to begin.');
+            await sleep(1200);
+            continue;
+          }
 
-        if (isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)) {
+          // Strict pause while active signal, MTG step, or 2.5s post-result display is active
+          if (isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)) {
+            await evaluateAndMaybePublish(targets);
+            await sleep(800);
+            continue;
+          }
+
+          const scanTargets = targets;
+          const batchResults: Record<string, MarketScanCandidate> = {};
+          let batchErr: string | null = null;
+          let cursor = 0;
+          const workerCount = Math.min(MAX_PARALLEL_SCANS, Math.max(1, scanTargets.length));
+          const workers = Array.from({ length: workerCount }, async () => {
+            while (
+              aiRunTokenRef.current === token &&
+              !isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)
+            ) {
+              const idx = cursor;
+              cursor += 1;
+              if (idx >= scanTargets.length) break;
+              const sym = scanTargets[idx];
+              const res = await scanSingleMarket(sym);
+              if (
+                aiRunTokenRef.current !== token ||
+                isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)
+              ) {
+                break;
+              }
+              if (res.cand) {
+                batchResults[sym] = res.cand;
+                scanTimestampBySymbolRef.current.set(sym, Date.now());
+                const mergedSingle = { ...scanResultsRef.current, [sym]: res.cand };
+                scanResultsRef.current = mergedSingle;
+                setScanResults(mergedSingle);
+                lastBatchReady = Object.keys(batchResults).length;
+                lastBatchError = null;
+                if (new Date().getSeconds() >= 50) {
+                  await evaluateAndMaybePublish(targets);
+                }
+              } else if (res.error && !batchErr) {
+                batchErr = res.error;
+              }
+            }
+          });
+
+          await Promise.allSettled(workers);
+          if (aiRunTokenRef.current !== token) break;
+
+          if (isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)) {
+            await evaluateAndMaybePublish(targets);
+            await sleep(800);
+            continue;
+          }
+
+          lastBatchReady = Object.keys(batchResults).length;
+          lastBatchError = lastBatchReady === 0 ? batchErr : null;
+
+          // If all scanned pairs in the batch are trap/cooldown/low-candle blocked, auto-swap to fresh open pairs
+          if (activePool.length > targets.length) {
+            const cands = Object.values(batchResults);
+            const hasActionable = cands.some(
+              (c) =>
+                c.direction !== 'WAIT' &&
+                c.candleCount >= 25 &&
+                !c.blockedByTrap &&
+                !c.knowledgeAvoid &&
+                (c.blueprintHardVetoes?.length ?? 0) === 0
+            );
+            if (!hasActionable && cands.length > 0) {
+              const rotated = selectReplenishmentMarkets(
+                activePool,
+                [],
+                getCooldownUntilMap(),
+                Date.now(),
+                AUTO_RESELECT_MARKET_COUNT,
+                MIN_PAYOUT_THRESHOLD
+              );
+              if (
+                rotated.length > 0 &&
+                rotated.some((s) => !targets.includes(s))
+              ) {
+                selectedSymbolsRef.current = rotated;
+                setSelectedSymbols(rotated);
+                targets = rotated;
+              }
+            }
+          }
+
           await evaluateAndMaybePublish(targets);
-          await sleep(800);
-          continue;
+
+          const secNow = new Date().getSeconds();
+          await sleep(secNow >= 48 && secNow <= 58 ? 700 : 2000);
+        } catch {
+          await sleep(1500);
         }
-
-        lastBatchReady = Object.keys(batchResults).length;
-        lastBatchError = lastBatchReady === 0 ? batchErr : null;
-
-        await evaluateAndMaybePublish(targets);
-
-        const secNow = new Date().getSeconds();
-        await sleep(secNow >= 48 && secNow <= 58 ? 800 : 2500);
       }
     };
 
@@ -1739,7 +1839,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       aiRunTokenRef.current += 1;
       clearInterval(preEntryTimer);
     };
-  }, [aiRunning, persistSignal, scanSingleMarket]);
+  }, [aiRunning, persistSignal, scanSingleMarket, getCooldownUntilMap]);
 
   const toggleMarketSelected = (symbol: string) => {
     const info = marketBySymbol.get(symbol);
@@ -1920,9 +2020,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     : '00:00–10:00';
   const remainingMs = clockWindow ? clockWindow.remainingMs : TEN_MIN_WINDOW_MS;
   const progressPct = clockWindow
-    ? signalMode === '1m' || signalMode === 'auto_ai'
-      ? Math.min(100, ((Math.floor(clockWindow.elapsedMs / 1000) % 60) / 60) * 100)
-      : Math.min(100, (clockWindow.elapsedMs / TEN_MIN_WINDOW_MS) * 100)
+    ? Math.min(100, ((Math.floor(clockWindow.elapsedMs / 1000) % 60) / 60) * 100)
     : 0;
 
   const bankrollStatus = useMemo(() => getBankrollSessionStatus(bankroll), [bankroll]);
@@ -1979,7 +2077,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     aiRunning,
     onToggleAiAuto: handleToggleAiAuto,
     signalMode,
-    onChangeSignalMode: setSignalMode,
     mtgEnabled,
     onToggleMtg: () => setMtgEnabled((v) => !v),
     scanResults,

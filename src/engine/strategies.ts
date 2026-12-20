@@ -844,7 +844,13 @@ export function evaluateAllNineteenStrategies(
 
   // 13. Midrange Avoidance
   {
-    const inMidrange = pricePosInRange > 0.37 && pricePosInRange < 0.63 && trends['1m'] === 'RANGING';
+    const alignedTrendFlow =
+      (trends['1m'] === 'BULLISH' && trends['5m'] === 'BULLISH' && ind.ema6 > ind.ema18 && ind.efficiencyRatio12 >= 0.22) ||
+      (trends['1m'] === 'BEARISH' && trends['5m'] === 'BEARISH' && ind.ema6 < ind.ema18 && ind.efficiencyRatio12 >= 0.22);
+    const inMidrange =
+      pricePosInRange > 0.37 &&
+      pricePosInRange < 0.63 &&
+      (trends['1m'] === 'RANGING' || (trends['5m'] === 'RANGING' && !alignedTrendFlow));
     if (inMidrange) {
       evals.push(
         makeEval(
@@ -853,7 +859,7 @@ export function evaluateAllNineteenStrategies(
           75,
           80,
           ['Midrange zone detected — warns against low-edge entries'],
-          ['Price trapped in middle 26% of sideways range'],
+          ['Price trapped in middle 26% of sideways/choppy range'],
           statsMap
         )
       );
@@ -1640,6 +1646,16 @@ export function analyzeOtcMarket(input: AnalyzeMarketInput): MarketAnalysisCard 
     rejectionReason = `Conflicting opposing evidence (${opposingEvidence}/100)`;
   } else if (midrangePenalty > 0) {
     rejectionReason = 'Blocked by Midrange Avoidance filter';
+  } else if (
+    isReversalSetup &&
+    trends['5m'] === 'RANGING' &&
+    ind.supportLevel < ind.resistanceLevel &&
+    (ind.price - ind.supportLevel) / Math.max(ind.resistanceLevel - ind.supportLevel, 1e-8) > 0.32 &&
+    (ind.price - ind.supportLevel) / Math.max(ind.resistanceLevel - ind.supportLevel, 1e-8) < 0.68 &&
+    ind.breakoutState !== 'CONFIRMED_FAKE_BREAKOUT_REV' &&
+    ind.breakoutState !== 'CONFIRMED_FAKE_BREAKDOWN_REV'
+  ) {
+    rejectionReason = 'Unanchored midrange reversal blocked — awaiting outer S/R rejection';
   } else if (ind.anatomy.isDoji) {
     rejectionReason = 'Current candle is indecision doji';
   } else if (dominantConfirming.length < 2) {

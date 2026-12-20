@@ -436,6 +436,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       fast?: boolean;
       preferTipOverHistory?: boolean;
       maxAgeMs?: number;
+      historyTimeoutMs?: number;
     }
   ): Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
     const cacheKey = `${symbol}:${marketType}:${period}`;
@@ -447,13 +448,14 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const preferTipOverHistory = Boolean(options?.preferTipOverHistory);
     const allowBackfill = options?.allowBackfill !== false;
     const cacheTtl = options?.maxAgeMs ?? (highPriority ? HIGH_PRIORITY_CACHE_TTL_MS : MERGED_CACHE_TTL_MS);
+    const effectiveCacheTtl = !fast && cached && cached.candles.length < 30 && requestedLimit >= 60 ? Math.min(cacheTtl, 5_000) : cacheTtl;
 
     // 1. Serve cached candles immediately (fast first paint!) and enqueue deep backfill up to 300 if short
     if (
       !forceFresh &&
       cached &&
       cached.candles.length > 0 &&
-      (fast || nowMs - cached.updatedAtMs < cacheTtl)
+      (fast || nowMs - cached.updatedAtMs < effectiveCacheTtl)
     ) {
       if (allowBackfill && cached.candles.length < TARGET_CHART_CANDLES) {
         scheduleBackgroundBackfill(symbol, marketType, period, highPriority);
@@ -500,12 +502,19 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         const targetForCall = forceFresh
           ? Math.min(Math.max(requestedLimit, 20), 60)
           : Math.max(requestedLimit, TARGET_CHART_CANDLES);
+        const hasWarmAnalysisHistory = Boolean(curCached && curCached.candles.length >= 35);
         const isShortHistory = !curCached || curCached.candles.length < TARGET_CHART_CANDLES;
-        // When a market is cold/short and the caller didn't ask for a fast tip (e.g. direct chart loads), fetch /candles/history directly!
+        // Fetch /candles/history directly whenever a market lacks minimal OHLC depth (<35 bars),
+        // or when the caller didn't restrict to tip-only on a still-short cache.
         const useDeepHistoryRoute =
-          !forceFresh && !fast && !preferTipOverHistory && isShortHistory && targetForCall >= 120;
+          !forceFresh &&
+          !fast &&
+          (!hasWarmAnalysisHistory || !preferTipOverHistory) &&
+          isShortHistory &&
+          targetForCall >= 120;
 
         let upstream: { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string };
+        const histTimeout = options?.historyTimeoutMs ?? HISTORY_TIMEOUT_MS;
         if (useDeepHistoryRoute) {
           historyInitialTried.add(cacheKey);
           const histQs = new URLSearchParams({
@@ -517,7 +526,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           upstream = await proxyJson(
             `/api/pyquotex/candles/history?${histQs.toString()}`,
             undefined,
-            HISTORY_TIMEOUT_MS
+            histTimeout
           );
           if (!upstream.ok) {
             // Fallback to fast tip route so the chart still paints live data
@@ -572,18 +581,56 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           return upstream;
         }
 
-        const primaryRawList = Array.isArray(upstream.data.candles) ? upstream.data.candles : [];
-        const recvMs =
+        let primaryRawList = Array.isArray(upstream.data.candles) ? upstream.data.candles : [];
+        let recvMs =
           typeof upstream.data.receivedAtTimestamp === 'number'
             ? upstream.data.receivedAtTimestamp
             : Date.now();
-        const nowSec = Math.floor(recvMs / 1000);
-        const normalized = normalizePyQuotexCandles(primaryRawList, period, { receivedAtMs: recvMs, nowSec });
+        let nowSec = Math.floor(recvMs / 1000);
+        let normalized = normalizePyQuotexCandles(primaryRawList, period, { receivedAtMs: recvMs, nowSec });
 
-        const merged = mergePyQuotexCandles(curCached?.candles ?? [], normalized, period, {
+        let merged = mergePyQuotexCandles(curCached?.candles ?? [], normalized, period, {
           nowSec,
           limit: MAX_CACHED_CANDLES,
         });
+
+        // If tip route succeeded but returned too few bars for valid strategy analysis (<30), recover immediately via deep history
+        if (!forceFresh && !fast && !useDeepHistoryRoute && merged.length < 30 && targetForCall >= 60) {
+          historyInitialTried.add(cacheKey);
+          const recoveryQs = new URLSearchParams({
+            symbol,
+            marketType,
+            period: String(period),
+            limit: String(Math.min(Math.max(targetForCall, TARGET_CHART_CANDLES) + 20, MAX_CACHED_CANDLES)),
+          });
+          const histRecovery = await proxyJson(
+            `/api/pyquotex/candles/history?${recoveryQs.toString()}`,
+            undefined,
+            histTimeout
+          );
+          if (histRecovery.ok && Array.isArray(histRecovery.data.candles)) {
+            const hRecvMs =
+              typeof histRecovery.data.receivedAtTimestamp === 'number'
+                ? histRecovery.data.receivedAtTimestamp
+                : Date.now();
+            const hNowSec = Math.floor(hRecvMs / 1000);
+            const hNorm = normalizePyQuotexCandles(histRecovery.data.candles, period, {
+              receivedAtMs: hRecvMs,
+              nowSec: hNowSec,
+            });
+            const hMerged = mergePyQuotexCandles(merged, hNorm, period, {
+              nowSec: hNowSec,
+              limit: MAX_CACHED_CANDLES,
+            });
+            if (hMerged.length > merged.length) {
+              merged = hMerged;
+              normalized = hNorm;
+              recvMs = hRecvMs;
+              nowSec = hNowSec;
+              upstream = histRecovery;
+            }
+          }
+        }
 
         if (merged.length > 0) {
           historyCache.set(cacheKey, {
@@ -1069,6 +1116,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       maxAgeMs: PREVIEW_CACHE_TTL_MS,
       preferTipOverHistory: true,
       allowBackfill: true,
+      historyTimeoutMs: 11_000,
     });
     if (!upstream.ok) {
       res.json({
@@ -1087,21 +1135,51 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         ? upstream.data.receivedAtTimestamp
         : Date.now();
     const nowSec = Math.floor(recvMs / 1000);
-    const structure = analyzeMarketStructure(normalized, { swingSpan: 2 });
 
     const upstreamVal = upstream.data.validation as
       | { checks?: Record<string, unknown> }
       | undefined;
-    const converted = toEngineCandlesFromPyQuotex({
+    let analysisCandles = normalized;
+    let converted = toEngineCandlesFromPyQuotex({
       symbol: check.symbol,
       marketType: check.marketType,
       period,
-      candles: normalized,
+      candles: analysisCandles,
       connectionActive: Boolean(upstream.data.ok),
       realtimeActive: Boolean(upstreamVal?.checks?.realtimeUpdatesArriving),
       lastRealtimeAtMs: recvMs,
       nowSec,
     });
+
+    // If older historical bars contain a gap, extract the latest strictly contiguous gap-free tail (>=25 bars)
+    if (!converted.ok && converted.validation.qualityStatus === 'INCOMPLETE_GAPS' && normalized.length >= 25) {
+      let tailStart = normalized.length - 1;
+      while (
+        tailStart > 0 &&
+        normalized[tailStart].time - normalized[tailStart - 1].time === period
+      ) {
+        tailStart -= 1;
+      }
+      const contiguousTail = normalized.slice(tailStart);
+      if (contiguousTail.length >= 25) {
+        const tailConverted = toEngineCandlesFromPyQuotex({
+          symbol: check.symbol,
+          marketType: check.marketType,
+          period,
+          candles: contiguousTail,
+          connectionActive: Boolean(upstream.data.ok),
+          realtimeActive: Boolean(upstreamVal?.checks?.realtimeUpdatesArriving),
+          lastRealtimeAtMs: recvMs,
+          nowSec,
+        });
+        if (tailConverted.ok) {
+          analysisCandles = contiguousTail;
+          converted = tailConverted;
+        }
+      }
+    }
+
+    const structure = analyzeMarketStructure(analysisCandles, { swingSpan: 2 });
 
     if (!converted.ok) {
       const blockedSignal = evaluatePyQuotexSignal({

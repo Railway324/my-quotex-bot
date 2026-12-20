@@ -401,4 +401,66 @@ test('buildKnowledgeTransferContext transfers prior model wins, losses, rules, w
   assert.ok(ctx.summaryPrompt.includes('Target Pair Memory'));
 });
 
+test('AI Knowledge 15m cooldown anchors strictly to lastLossAtMs so new wins never trigger false lockouts', () => {
+  const t0 = 1_700_000_000_000;
+  const mkTrade = (
+    id: string,
+    outcome: SavedOtcSignal['finalOutcome'],
+    ts: number
+  ): SavedOtcSignal => ({
+    id,
+    symbol: 'NZDUSD_otc',
+    marketName: 'NZD/USD (OTC)',
+    marketType: 'OTC',
+    direction: 'CALL',
+    entryTimeSec: Math.floor(ts / 1000),
+    mtgTimeSec: Math.floor(ts / 1000) + 60,
+    expiryTimeSec: Math.floor(ts / 1000) + 60,
+    entryPrice: 0.61,
+    exitPrice: outcome === 'LOSS' ? 0.609 : 0.611,
+    mtgExitPrice: null,
+    confidence: 82,
+    accuracyScore: 84,
+    payout: 86,
+    mode: 'AUTO_AI',
+    trendLabel: 'BULLISH',
+    reason: 'Trend pullback',
+    confirmations: ['EMA Align'],
+    setupType: 'PULLBACK_RECLAIM',
+    snrZone: 'AT_SUPPORT',
+    trendContext: 'BULLISH',
+    volatilityRegime: 'HEALTHY',
+    directOutcome: outcome === 'DIRECT_WIN' ? 'WIN' : 'LOSS',
+    mtgOutcome: outcome === 'LOSS' ? 'LOSS' : 'NOT_NEEDED',
+    finalOutcome: outcome,
+    netPnl: outcome === 'LOSS' ? -1.0 : 0.86,
+    mtgEnabled: true,
+    createdAtMs: ts - 60_000,
+    settledAtMs: ts,
+  });
+
+  // Two old losses settled > 25 minutes ago -> expired 15m cooldown
+  let state = createInitialAiKnowledgeState();
+  state = learnFromSettledSignal(state, mkTrade('old-l1', 'LOSS', t0));
+  state = learnFromSettledSignal(state, mkTrade('old-l2', 'LOSS', t0 + 60_000));
+
+  // Then a fresh WIN settled just 1 minute ago (overall setup winRate still < 50%: 1W / 2L = 33%)
+  const winTs = t0 + 30 * 60_000;
+  state = learnFromSettledSignal(state, mkTrade('fresh-w1', 'DIRECT_WIN', winTs));
+
+  // Checking 2 minutes after the WIN: must NOT put setup back on 15m loss cooldown!
+  const insights = getAiKnowledgeInsights(state, winTs + 120_000);
+  assert.equal(insights.weakSetups.some((x) => x.key === 'PULLBACK_RECLAIM'), false);
+
+  const plan = evaluateAiKnowledgePlan(state, {
+    symbol: 'GBPUSD_otc',
+    setupType: 'PULLBACK_RECLAIM',
+    snrZone: 'AT_SUPPORT',
+    trendContext: 'BULLISH',
+    nowMs: winTs + 120_000,
+  });
+  assert.equal(plan.avoid, false);
+});
+
+
 

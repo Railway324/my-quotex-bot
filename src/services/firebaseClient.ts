@@ -72,7 +72,7 @@ export function initAnalyticsSafely(): void {
 
 export type SignalOutcome = 'PENDING' | 'DIRECT_WIN' | 'MTG_WIN' | 'LOSS' | 'DRAW';
 export type FirestoreSyncState = 'IDLE' | 'SYNCING' | 'SYNCED' | 'PERMISSION_DENIED' | 'ERROR';
-export type SignalFrequencyMode = '1m' | 'auto_ai';
+export type SignalFrequencyMode = 'auto_ai';
 export type AppLanguage = 'en' | 'bn';
 
 export interface SavedOtcSignal {
@@ -349,13 +349,12 @@ export interface UserOtcPreferences {
   period?: number;
   marketType?: 'OTC' | 'REAL';
   mtgEnabled?: boolean;
-  signalMode?: SignalFrequencyMode | '10m';
+  signalMode?: SignalFrequencyMode | '1m' | '10m';
   language?: AppLanguage;
   bankroll?: BankrollConfig;
 }
 
-export function normalizeSignalMode(raw: unknown): SignalFrequencyMode {
-  if (raw === '1m') return '1m';
+export function normalizeSignalMode(_raw: unknown): SignalFrequencyMode {
   return 'auto_ai';
 }
 

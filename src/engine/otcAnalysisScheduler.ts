@@ -3,10 +3,11 @@ import type { SavedOtcSignal, SignalFrequencyMode } from '../services/firebaseCl
 
 export const TEN_MIN_WINDOW_MS = 10 * 60 * 1000;
 export const GUARANTEE_TRIGGER_MS = 9 * 60 * 1000; // Final minute of 10m cycle
-export const EARLY_HIGH_ACCURACY_MIN_SCORE = 74;
+export const EARLY_HIGH_ACCURACY_MIN_SCORE = 76;
 export const MIN_PAYOUT_THRESHOLD = 77;
 export const AUTO_RESELECT_MARKET_COUNT = 8;
 export const MTG_STAKE_MULTIPLIER = 2.2;
+const DEFAULT_LOSS_COOLDOWN_MS = 15 * 60 * 1000;
 
 export interface MarketScanCandidate {
   symbol: string;
@@ -118,6 +119,51 @@ export function pickTopEligibleMarkets(
     .map((m) => m.symbol);
 }
 
+/**
+ * Keeps selected market pool healthy by replacing closed/<77%/cooldown-blocked pairs
+ * with the highest-payout open eligible markets not currently on 15m loss cooldown.
+ */
+export function selectReplenishmentMarkets(
+  markets: PyQuotexMarketItem[],
+  currentSelected: string[],
+  cooldownUntilBySymbol: Record<string, number | undefined>,
+  nowMs: number,
+  targetCount = AUTO_RESELECT_MARKET_COUNT,
+  minPayout = MIN_PAYOUT_THRESHOLD
+): string[] {
+  const limit = Math.max(1, Math.floor(targetCount));
+  const eligible = [...markets]
+    .filter((m) => m.isOpen && (m.payout1m === null || m.payout1m >= minPayout))
+    .sort((a, b) => (b.payout1m ?? 0) - (a.payout1m ?? 0));
+  const eligibleSet = new Set(eligible.map((m) => m.symbol));
+  const isCooling = (sym: string): boolean => {
+    const until = cooldownUntilBySymbol[sym];
+    return typeof until === 'number' && Number.isFinite(until) && until > nowMs;
+  };
+
+  // Preserve eligible, non-cooldown user selections first
+  const next: string[] = [];
+  for (const sym of currentSelected) {
+    if (eligibleSet.has(sym) && !isCooling(sym) && !next.includes(sym)) {
+      next.push(sym);
+    }
+  }
+  // Fill remaining slots with highest-payout eligible markets not on cooldown
+  for (const m of eligible) {
+    if (next.length >= limit) break;
+    if (!isCooling(m.symbol) && !next.includes(m.symbol)) {
+      next.push(m.symbol);
+    }
+  }
+  // Ultimate fallback: if almost all markets are simultaneously in cooldown, allow highest-payout open markets
+  if (next.length === 0) {
+    for (const m of eligible.slice(0, limit)) {
+      if (!next.includes(m.symbol)) next.push(m.symbol);
+    }
+  }
+  return next.slice(0, Math.max(limit, currentSelected.filter((s) => eligibleSet.has(s) && !isCooling(s)).length));
+}
+
 export function computeCandidateAccuracy(c: MarketScanCandidate): RankedOtcCandidate | null {
   if (!Number.isFinite(c.price) || c.price <= 0 || c.candleCount < 5) {
     return null;
@@ -157,6 +203,19 @@ export function computeCandidateAccuracy(c: MarketScanCandidate): RankedOtcCandi
   if (structureAligned) score += 7;
   if (structureConflict) score -= 9;
   if (breakAligned) score += 4;
+
+  // Empirical setup + zone edge weighting from live trade history
+  if (c.snrZone === 'MID_RANGE') {
+    score -= c.structureTrend === 'RANGING' ? 7 : 4;
+  } else if (
+    (c.snrZone === 'BREAKOUT_ZONE' && structureAligned) ||
+    c.setupType === 'PULLBACK_RECLAIM'
+  ) {
+    score += 4;
+  }
+  if (c.setupType === 'REVERSAL' && c.structureTrend === 'RANGING') {
+    score -= 4;
+  }
 
   if (c.payout >= 88) score += 4;
   else if (c.payout >= 82) score += 2.5;
@@ -292,11 +351,7 @@ export function createOtcSignalRecord(
     payout: candidate.payout,
     mode,
     trendLabel: candidate.trendLabel,
-    reason:
-      candidate.knowledgePlan ??
-      (mode === 'EVERY_1M'
-        ? `Every 1-min top AI setup · ${candidate.trendLabel}`
-        : `Auto AI setup · ${candidate.trendLabel}`),
+    reason: candidate.knowledgePlan ?? `Auto AI setup · ${candidate.trendLabel}`,
     confirmations: candidate.confirmations.slice(0, 5),
     setupType: candidate.setupType,
     snrZone: candidate.snrZone,
@@ -703,9 +758,9 @@ export function computeWallClockTenMinWindow(
   const nowSec = Math.floor(nowMs / 1000);
   const secInMinute = nowSec % 60;
   const targetEntryTimeSec = Math.floor(nowSec / 60) * 60 + 60;
-  const isFiveSecPreEntry = secInMinute >= 53 && secInMinute <= 58;
+  const isFiveSecPreEntry = secInMinute >= 52 && secInMinute <= 58;
   const secondsUntilNextPreEntry =
-    secInMinute < 55 ? 55 - secInMinute : 60 - secInMinute + 55;
+    secInMinute < 54 ? 54 - secInMinute : 60 - secInMinute + 54;
 
   return {
     blockId,
@@ -732,12 +787,12 @@ export interface WallClockSchedulerInput {
   existingSignalKeys: Set<string>;
   minAutoScore?: number;
   sessionStartMs?: number;
-  signalMode: SignalFrequencyMode;
+  signalMode?: SignalFrequencyMode;
 }
 
 export interface WallClockSchedulerDecision {
   window: WallClockTenMinWindow;
-  action: 'WAIT' | 'PUBLISH_EVERY_1M' | 'PUBLISH_AUTO_AI';
+  action: 'WAIT' | 'PUBLISH_AUTO_AI';
   candidate: RankedOtcCandidate | null;
   entryTimeSec: number;
   ranked: RankedOtcCandidate[];
@@ -769,10 +824,9 @@ export function isSignalCyclePaused(
 }
 
 /**
- * Clean 2-Mode Scheduler (strictly separated, never mixed):
+ * Clean Auto AI Signal Scheduler:
  * - Global lock: pauses ALL scanning & signal issuance while an active/MTG signal is PENDING.
- * - '1m': Guarantees 1 top-ranked clean signal every minute at 5s pre-entry (:53..:58) once previous settles.
- * - 'auto_ai': Continuously runs AI pattern + MTF + Knowledge analysis & fires whenever a qualifying setup clears.
+ * - Continuously runs AI pattern + MTF + Knowledge analysis & fires whenever a qualifying setup clears.
  */
 export function evaluateWallClockScheduler(
   input: WallClockSchedulerInput
@@ -780,7 +834,6 @@ export function evaluateWallClockScheduler(
   const window = computeWallClockTenMinWindow(input.nowMs, input.sessionStartMs);
   const ranked = rankOtcCandidates(input.candidates);
   const entryTimeSec = window.targetEntryTimeSec;
-  const mode = input.signalMode;
   const minAutoScore = input.minAutoScore ?? EARLY_HIGH_ACCURACY_MIN_SCORE;
 
   // STRICT GLOBAL PAUSE: Never analyze/emit new signals while an active signal or MTG step is pending
@@ -817,53 +870,6 @@ export function evaluateWallClockScheduler(
     };
   }
 
-  // MODE 1: EVERY 1-MINUTE MODE
-  if (mode === '1m') {
-    if (!window.isFiveSecPreEntry) {
-      return {
-        window,
-        action: 'WAIT',
-        candidate: null,
-        entryTimeSec,
-        ranked,
-        reason: `Every 1m active · 5s pre-entry in ${window.secondsUntilNextPreEntry}s`,
-      };
-    }
-
-    const freshRanked = ranked.filter(
-      (r) => !input.existingSignalKeys.has(`${r.symbol}:${entryTimeSec}`) && r.payout >= MIN_PAYOUT_THRESHOLD
-    );
-    // Prefer blueprint-clean & trap-free market first; fallback to highest-scored fresh market to honor 1m signal guarantee
-    const bestCleanBlueprint = freshRanked.find(
-      (r) =>
-        !r.blockedByTrap &&
-        !r.knowledgeAvoid &&
-        (r.blueprintHardVetoes?.length ?? 0) === 0 &&
-        r.direction !== 'WAIT'
-    );
-    const bestNonTrap = freshRanked.find((r) => !r.blockedByTrap && !r.knowledgeAvoid && r.direction !== 'WAIT');
-    const best = bestCleanBlueprint ?? bestNonTrap ?? freshRanked[0] ?? null;
-    if (best) {
-      return {
-        window,
-        action: 'PUBLISH_EVERY_1M',
-        candidate: best,
-        entryTimeSec,
-        ranked,
-        reason: `1m signal: #1 ${best.marketName} (${Math.round(best.accuracyScore)}%) issued 5s pre-entry`,
-      };
-    }
-    return {
-      window,
-      action: 'WAIT',
-      candidate: null,
-      entryTimeSec,
-      ranked,
-      reason: '1m mode waiting for live candle snapshots...',
-    };
-  }
-
-  // MODE 2: CONTINUOUS AUTO AI ANALYSIS MODE
   if (!window.isFiveSecPreEntry) {
     return {
       window,
@@ -884,6 +890,7 @@ export function evaluateWallClockScheduler(
         !r.knowledgeAvoid &&
         (r.blueprintHardVetoes?.length ?? 0) === 0 &&
         r.direction !== 'WAIT' &&
+        r.candleCount >= 25 &&
         (r.sequenceMatched || r.validForSignal || r.accuracyScore >= minAutoScore)
     ) ?? null;
 
@@ -907,3 +914,5 @@ export function evaluateWallClockScheduler(
     reason: `Auto AI analyzing ${ranked.length} markets — avoiding traps & awaiting clean entry`,
   };
 }
+
+export { DEFAULT_LOSS_COOLDOWN_MS };

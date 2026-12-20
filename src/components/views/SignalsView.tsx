@@ -55,8 +55,6 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
     onReloadChart,
     aiRunning,
     onToggleAiAuto,
-    signalMode,
-    onChangeSignalMode,
     mtgEnabled,
     onToggleMtg,
     scanNote,
@@ -760,52 +758,23 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
         </section>
       ) : null}
 
-      {/* 2-Mode Signal Engine Controls (Every 1m | Auto AI | 1-Step MTG) */}
+      {/* Auto AI Signal Engine + 1-Step MTG Controls */}
       <section className="rounded-2xl border border-slate-800/90 bg-[#0B1220] p-4 space-y-3.5">
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-          {/* Option 1: Every 1 Min */}
-          <button
-            type="button"
-            data-testid="mode-1m-btn"
-            onClick={() => onChangeSignalMode('1m')}
-            className={`rounded-xl border px-3.5 py-2.5 text-left transition cursor-pointer ${
-              signalMode === '1m'
-                ? 'border-[#16C784] bg-emerald-500/15 text-white'
-                : 'border-slate-800 bg-[#050912] text-slate-400 hover:border-slate-600'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-extrabold">{copy.modeEvery1m}</span>
-              <span
-                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                  signalMode === '1m' ? 'bg-[#16C784]' : 'bg-slate-700'
-                }`}
-              />
-            </div>
-            <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{copy.modeEvery1mDesc}</div>
-          </button>
-
-          {/* Option 3: Auto AI */}
-          <button
-            type="button"
-            data-testid="mode-auto-ai-btn"
-            onClick={() => onChangeSignalMode('auto_ai')}
-            className={`rounded-xl border px-3.5 py-2.5 text-left transition cursor-pointer ${
-              signalMode === 'auto_ai'
-                ? 'border-indigo-400 bg-indigo-500/15 text-white'
-                : 'border-slate-800 bg-[#050912] text-slate-400 hover:border-slate-600'
-            }`}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {/* Auto AI Engine (Active System) */}
+          <div
+            data-testid="mode-auto-ai-card"
+            className="rounded-xl border border-indigo-400/80 bg-indigo-500/15 px-3.5 py-2.5 text-left text-white"
           >
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-extrabold">{copy.modeAutoAi}</span>
-              <span
-                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                  signalMode === 'auto_ai' ? 'bg-indigo-400' : 'bg-slate-700'
-                }`}
-              />
+              <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-bold text-indigo-300">
+                <span className="w-2 h-2 rounded-full bg-indigo-400" />
+                ACTIVE
+              </span>
             </div>
-            <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{copy.modeAutoAiDesc}</div>
-          </button>
+            <div className="text-[11px] text-slate-300 mt-0.5 leading-snug">{copy.modeAutoAiDesc}</div>
+          </div>
 
           {/* 1-Step MTG Toggle */}
           <button
@@ -849,11 +818,7 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
               {aiRunning
                 ? isAnalysisPaused
                   ? `${copy.analysisPausedBadge} · 00:00`
-                  : signalMode === '1m'
-                  ? `1m · ${formatElapsedTimer(clockWindow?.elapsedMs ?? 0)} · ${blockSignalCount} sent`
                   : `Auto AI · ${formatElapsedTimer(clockWindow?.elapsedMs ?? 0)} · ${blockSignalCount} sent`
-                : signalMode === '1m'
-                ? '1m · 00:00'
                 : 'Auto AI · 00:00'}
             </span>
           </div>

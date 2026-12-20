@@ -11,6 +11,7 @@ import {
   rankOtcCandidates,
   resolveUnverifiablePendingSignal,
   sanitizeCandlesForChart,
+  selectReplenishmentMarkets,
   settleOtcSignal,
   summarizeAccountPerformance,
   type MarketScanCandidate,
@@ -149,41 +150,39 @@ test('sanitizeCandlesForChart removes bad values, dedupes, sorts, and repairs in
   assert.equal(cleaned[1].low, 1.2);
 });
 
-test('evaluateWallClockScheduler strictly separates 1m and auto_ai modes and pauses during pending trades', () => {
+test('evaluateWallClockScheduler enforces Auto AI rules, pauses during pending trades, and requires >=25 candles', () => {
   const sessionStart = Math.floor(1_700_000_000_000 / 60_000) * 60_000;
   const at55s = sessionStart + 55_000;
   const at8m55s = sessionStart + 8 * 60_000 + 55_000;
-  const strongCand = makeCandidate({ rawConfidence: 84, validForSignal: true, payout: 88 });
+  const strongCand = makeCandidate({ rawConfidence: 84, validForSignal: true, payout: 88, candleCount: 180 });
+  const lowCandleCand = makeCandidate({ symbol: 'USDJPY_otc', rawConfidence: 88, validForSignal: true, payout: 88, candleCount: 12 });
   const trapCand = makeCandidate({ symbol: 'GBPUSD_otc', blockedByTrap: true, direction: 'WAIT', validForSignal: false, rawConfidence: 50 });
 
-  // Global rule: ANY active pending signal pauses BOTH modes until settled
-  for (const mode of ['1m', 'auto_ai'] as const) {
-    const paused = evaluateWallClockScheduler({
-      nowMs: at8m55s,
-      selectedSymbols: ['EURUSD_otc'],
-      candidates: [strongCand],
-      signalsInCurrentBlock: 0,
-      hasActivePendingSignal: true,
-      existingSignalKeys: new Set(),
-      sessionStartMs: sessionStart,
-      signalMode: mode,
-    });
-    assert.equal(paused.action, 'WAIT', `${mode} must pause while active trade/MTG is running`);
-  }
-
-  // 1m mode emits immediately at 5s pre-entry once pending is false
-  const emit1m = evaluateWallClockScheduler({
-    nowMs: at55s,
+  // Global rule: ANY active pending signal pauses Auto AI until settled
+  const paused = evaluateWallClockScheduler({
+    nowMs: at8m55s,
     selectedSymbols: ['EURUSD_otc'],
     candidates: [strongCand],
     signalsInCurrentBlock: 0,
-    hasActivePendingSignal: false,
-    hasSignalForTargetMinute: false,
+    hasActivePendingSignal: true,
     existingSignalKeys: new Set(),
     sessionStartMs: sessionStart,
-    signalMode: '1m',
+    signalMode: 'auto_ai',
   });
-  assert.equal(emit1m.action, 'PUBLISH_EVERY_1M');
+  assert.equal(paused.action, 'WAIT', 'auto_ai must pause while active trade/MTG is running');
+
+  // Auto AI rejects candidates with < 25 candles
+  const skipCold = evaluateWallClockScheduler({
+    nowMs: at55s,
+    selectedSymbols: ['USDJPY_otc'],
+    candidates: [lowCandleCand],
+    signalsInCurrentBlock: 0,
+    hasActivePendingSignal: false,
+    existingSignalKeys: new Set(),
+    sessionStartMs: sessionStart,
+    signalMode: 'auto_ai',
+  });
+  assert.equal(skipCold.action, 'WAIT');
 
   // auto_ai avoids trap-blocked setups and fires on clean setups
   const skipTrapAuto = evaluateWallClockScheduler({
@@ -213,6 +212,36 @@ test('evaluateWallClockScheduler strictly separates 1m and auto_ai modes and pau
   assert.equal(TEN_MIN_WINDOW_MS, 600_000);
 });
 
+test('selectReplenishmentMarkets replaces cooled-down, closed, and <77% pairs automatically', () => {
+  const mk = (symbol: string, payout1m: number, isOpen = true): PyQuotexMarketItem => ({
+    symbol,
+    name: symbol,
+    marketType: 'OTC',
+    isOpen,
+    payout1m,
+    payout5m: payout1m,
+    source: 'pyquotex',
+  });
+  const pool = [
+    mk('PAIR1_otc', 92, true),
+    mk('PAIR2_otc', 90, true),
+    mk('PAIR3_otc', 88, true),
+    mk('PAIR4_otc', 74, true), // below 77%
+    mk('PAIR5_otc', 95, false), // closed
+  ];
+  const now = 1_700_000_000_000;
+  const cooldowns = { PAIR1_otc: now + 10 * 60_000 };
+  const next = selectReplenishmentMarkets(
+    pool,
+    ['PAIR1_otc', 'PAIR4_otc', 'PAIR5_otc'],
+    cooldowns,
+    now,
+    2,
+    77
+  );
+  assert.deepEqual(next, ['PAIR2_otc', 'PAIR3_otc']);
+});
+
 test('isSignalCyclePaused keeps analysis paused while PENDING and through brief result confirmation', () => {
   const now = 1_700_000_055_000;
   assert.equal(isSignalCyclePaused([{ finalOutcome: 'PENDING' }], now, null), true);
@@ -230,7 +259,7 @@ test('isSignalCyclePaused keeps analysis paused while PENDING and through brief 
     resultCooldownActive: true,
     existingSignalKeys: new Set(),
     sessionStartMs: sessionStart,
-    signalMode: '1m',
+    signalMode: 'auto_ai',
   });
   assert.equal(cooldownDecision.action, 'WAIT');
 });

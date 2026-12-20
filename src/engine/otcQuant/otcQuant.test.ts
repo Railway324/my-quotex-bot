@@ -510,11 +510,11 @@ describe('Real Wall-Clock 10-Minute Block & 5-Second Pre-Entry Scheduler', () =>
     assert.equal(restartedPreEntry.isFiveSecPreEntry, true);
   });
 
-  it('waits outside 5s pre-entry and while a signal is PENDING, fires auto_ai on strong setup, and guarantees 1m fallback', () => {
+  it('waits outside 5s pre-entry and while a signal is PENDING, fires auto_ai on strong setup, and rejects weak setups', () => {
     const strong = makeCandidate({ rawConfidence: 82, validForSignal: true });
     const weak = makeCandidate({ symbol: 'GBPJPY_otc', marketName: 'GBP/JPY OTC', rawConfidence: 55, validForSignal: false, direction: 'WAIT' });
 
-    // Outside :53–:58 -> WAIT even with strong signal
+    // Outside :52–:58 -> WAIT even with strong signal
     const outside = evaluateWallClockScheduler({
       nowMs: Date.UTC(2026, 11, 19, 12, 12, 30),
       selectedSymbols: ['EURUSD_otc'],
@@ -526,7 +526,7 @@ describe('Real Wall-Clock 10-Minute Block & 5-Second Pre-Entry Scheduler', () =>
     });
     assert.equal(outside.action, 'WAIT');
 
-    // Inside :53–:58 while PENDING -> WAIT
+    // Inside :52–:58 while PENDING -> WAIT
     const busy = evaluateWallClockScheduler({
       nowMs: Date.UTC(2026, 11, 19, 12, 12, 55),
       selectedSymbols: ['EURUSD_otc'],
@@ -550,19 +550,6 @@ describe('Real Wall-Clock 10-Minute Block & 5-Second Pre-Entry Scheduler', () =>
     });
     assert.equal(multiEarly.action, 'PUBLISH_AUTO_AI');
     assert.equal(multiEarly.candidate?.symbol, 'EURUSD_otc');
-
-    // Every 1m mode fires on best available market -> PUBLISH_EVERY_1M
-    const oneMinGuarantee = evaluateWallClockScheduler({
-      nowMs: Date.UTC(2026, 11, 19, 12, 19, 55),
-      selectedSymbols: ['GBPJPY_otc'],
-      candidates: [weak],
-      signalsInCurrentBlock: 0,
-      hasActivePendingSignal: false,
-      existingSignalKeys: new Set(),
-      signalMode: '1m',
-    });
-    assert.equal(oneMinGuarantee.action, 'PUBLISH_EVERY_1M');
-    assert.equal(oneMinGuarantee.candidate?.symbol, 'GBPJPY_otc');
 
     // Auto AI skips weak WAIT setups even in minute 9 -> WAIT
     const noWeakAuto = evaluateWallClockScheduler({
