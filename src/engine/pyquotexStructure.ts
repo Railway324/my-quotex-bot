@@ -136,18 +136,35 @@ export function mergePyQuotexCandles(
     if (!existing) {
       byTime.set(aligned, { ...c, time: aligned, candleStartTimestamp: aligned, period });
     } else {
-      // Prefer incoming OHLC, keeping wider true high/low bounds if source timestamps overlap
-      const high = Math.max(c.high, Math.max(c.open, c.close));
-      const low = Math.min(c.low, Math.min(c.open, c.close));
+      const isIncomplete = nowSec < aligned + period;
+      const existingNewer =
+        isIncomplete &&
+        typeof existing.receivedAtTimestamp === 'number' &&
+        typeof c.receivedAtTimestamp === 'number' &&
+        existing.receivedAtTimestamp > c.receivedAtTimestamp;
+
+      // Prefer incoming OHLC for closed bars; for the active live candle, keep wider bounds & never regress to older ticks
+      const mergedOpen = existingNewer ? existing.open : c.open;
+      const mergedClose = existingNewer ? existing.close : c.close;
+      const high = isIncomplete
+        ? Math.max(existing.high, c.high, mergedOpen, mergedClose)
+        : Math.max(c.high, Math.max(c.open, c.close));
+      const low = isIncomplete
+        ? Math.min(existing.low, c.low, mergedOpen, mergedClose)
+        : Math.min(c.low, Math.min(c.open, c.close));
       byTime.set(aligned, {
         ...existing,
         ...c,
         time: aligned,
         candleStartTimestamp: aligned,
         period,
+        open: mergedOpen,
+        close: mergedClose,
+        latestPrice: existingNewer ? existing.latestPrice ?? existing.close : c.latestPrice ?? c.close,
+        receivedAtTimestamp: existingNewer ? existing.receivedAtTimestamp : c.receivedAtTimestamp,
         high,
         low,
-        complete: nowSec >= aligned + period,
+        complete: !isIncomplete,
       });
     }
   }
@@ -201,10 +218,13 @@ export function applyLivePriceTick(
 
   const next = candles.slice();
   const last = next[next.length - 1];
+  const lastTimeAligned = Math.floor(last.time / period) * period;
 
-  if (barStart === last.time) {
+  if (barStart === lastTimeAligned) {
     next[next.length - 1] = {
       ...last,
+      time: lastTimeAligned,
+      candleStartTimestamp: lastTimeAligned,
       high: Math.max(last.high, price),
       low: Math.min(last.low, price),
       close: price,
@@ -215,26 +235,47 @@ export function applyLivePriceTick(
     return next;
   }
 
-  if (barStart > last.time) {
-    next[next.length - 1] = { ...last, complete: true };
-    // Only open the immediate next bar cleanly; never fabricate skipped gap bars
-    if (barStart - last.time === period) {
-      next.push({
-        time: barStart,
-        candleStartTimestamp: barStart,
-        open: last.close,
-        high: Math.max(last.close, price),
-        low: Math.min(last.close, price),
-        close: price,
-        volume: null,
-        period,
-        complete: false,
-        latestPrice: price,
-        sourceTimestamp: tickSec,
-        receivedAtTimestamp: timestampMs,
-      });
-    }
+  if (barStart > lastTimeAligned) {
+    next[next.length - 1] = {
+      ...last,
+      time: lastTimeAligned,
+      candleStartTimestamp: lastTimeAligned,
+      complete: true,
+    };
+    // Open the real current bar immediately. For continuous rollover use last.close;
+    // after a feed gap (>1 period), NEVER fabricate skipped middle bars — anchor open at the real live tick!
+    const isImmediateNext = barStart - lastTimeAligned === period;
+    const barOpen = isImmediateNext ? last.close : price;
+    next.push({
+      time: barStart,
+      candleStartTimestamp: barStart,
+      open: barOpen,
+      high: Math.max(barOpen, price),
+      low: Math.min(barOpen, price),
+      close: price,
+      volume: null,
+      period,
+      complete: false,
+      latestPrice: price,
+      sourceTimestamp: tickSec,
+      receivedAtTimestamp: timestampMs,
+    });
     return next;
+  }
+
+  // Minor client/server clock skew (<1 period) on an active incomplete candle: still animate the live bar
+  if (!last.complete && lastTimeAligned - barStart <= period) {
+    next[next.length - 1] = {
+      ...last,
+      time: lastTimeAligned,
+      candleStartTimestamp: lastTimeAligned,
+      high: Math.max(last.high, price),
+      low: Math.min(last.low, price),
+      close: price,
+      latestPrice: price,
+      complete: false,
+      receivedAtTimestamp: Math.max(last.receivedAtTimestamp ?? 0, timestampMs),
+    };
   }
 
   return next;

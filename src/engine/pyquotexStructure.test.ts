@@ -100,6 +100,47 @@ test('applyLivePriceTick updates active candle bounds and opens immediate next b
   assert.equal(rolled[1].close, 1.115);
 });
 
+test('applyLivePriceTick never freezes on feed gaps (>1 period) or minor clock skew', () => {
+  const initial = [mkCandle(ALIGNED, 1.1, 1.11, 1.09, 1.105)];
+  // 3-minute gap: must mark prior bar complete and open the real current bar WITHOUT fabricating middle bars
+  const afterGap = applyLivePriceTick(initial, 1.125, (ALIGNED + 185) * 1000, 60);
+  assert.equal(afterGap.length, 2);
+  assert.equal(afterGap[0].time, ALIGNED);
+  assert.equal(afterGap[0].complete, true);
+  assert.equal(afterGap[1].time, ALIGNED + 180);
+  assert.equal(afterGap[1].open, 1.125);
+  assert.equal(afterGap[1].close, 1.125);
+  assert.equal(afterGap[1].complete, false);
+
+  // Minor clock skew (tick timestamp 3s behind current incomplete bar start)
+  const skewed = applyLivePriceTick(afterGap, 1.132, (ALIGNED + 177) * 1000, 60);
+  assert.equal(skewed.length, 2);
+  assert.equal(skewed[1].high, 1.132);
+  assert.equal(skewed[1].close, 1.132);
+});
+
+test('mergePyQuotexCandles preserves fresher live ticks on active incomplete bar', () => {
+  const base = [
+    {
+      ...mkCandle(ALIGNED, 1.1, 1.125, 1.095, 1.12),
+      receivedAtTimestamp: (ALIGNED + 20) * 1000,
+      complete: false,
+    },
+  ];
+  const stalePoll = [
+    {
+      ...mkCandle(ALIGNED, 1.1, 1.11, 1.098, 1.104),
+      receivedAtTimestamp: (ALIGNED + 10) * 1000,
+      complete: false,
+    },
+  ];
+  const merged = mergePyQuotexCandles(base, stalePoll, 60, { nowSec: ALIGNED + 25 });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].close, 1.12);
+  assert.equal(merged[0].high, 1.125);
+  assert.equal(merged[0].low, 1.095);
+});
+
 test('analyzeMarketStructure detects BULLISH uptrend (HH / HL)', () => {
   // Smooth uptrend with clear peaks and troughs spaced > 2 bars apart
   const prices = [

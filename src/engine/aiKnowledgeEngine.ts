@@ -1,4 +1,8 @@
 import { DHAKA_OFFSET_MS } from './timingAndSettlement.ts';
+import {
+  classifyVerificationTier,
+  type BlueprintVerificationTier,
+} from './otcBlueprintEngine.ts';
 import type { SavedOtcSignal } from '../services/firebaseClient.ts';
 import type { OtcSnrZone, OtcVolatilityRegime } from './otcCandlePatterns.ts';
 
@@ -294,11 +298,17 @@ export interface KnowledgePlanEvaluation {
   avoidReason: string | null;
   planSummary: string;
   knowledgeTag: string;
+  verificationTier: BlueprintVerificationTier;
+  breakEvenWinRatePct: number;
+  wilsonLowerPct: number;
+  expectedValuePerUnit: number | null;
 }
 
 /**
  * Consults persistent AI Knowledge before issuing any signal to avoid repeated losing traps
  * and prioritize high-win-rate setups, S/R zones, and trends.
+ * Uses payout-aware break-even probability (1 / (1 + r)) and Wilson 95% CI so small samples (<30)
+ * are never treated as statistically verified.
  */
 export function evaluateAiKnowledgePlan(
   state: PersistentAiKnowledgeState | null | undefined,
@@ -309,15 +319,22 @@ export function evaluateAiKnowledgePlan(
     trendContext: string;
     volatilityRegime?: OtcVolatilityRegime | string;
     entryTimeSec?: number;
+    payoutPct?: number;
   }
 ): KnowledgePlanEvaluation {
+  const payoutPct = typeof input.payoutPct === 'number' && input.payoutPct > 0 ? input.payoutPct : 80;
   if (!state || state.totalVerified === 0) {
+    const base = classifyVerificationTier({ wins: 0, losses: 0, payoutPct });
     return {
       scoreDelta: 0,
       avoid: false,
       avoidReason: null,
       planSummary: `${input.setupType} · ${String(input.snrZone).replace(/_/g, ' ')} (${input.trendContext})`,
       knowledgeTag: 'Learning Baseline',
+      verificationTier: base.tier,
+      breakEvenWinRatePct: Number((base.breakEven01 * 100).toFixed(1)),
+      wilsonLowerPct: 0,
+      expectedValuePerUnit: null,
     };
   }
 
@@ -373,11 +390,32 @@ export function evaluateAiKnowledgePlan(
     ? `AI Boost +${scoreDelta}`
     : `${state.winRate}% Global (${state.totalVerified})`;
 
+  const statWins = setupStat?.wins ?? symProf?.wins ?? 0;
+  const statLosses = setupStat?.losses ?? symProf?.losses ?? 0;
+  const statsCheck = classifyVerificationTier({
+    wins: statWins,
+    losses: statLosses,
+    payoutPct,
+    hasOosValidation: statWins + statLosses >= 100,
+  });
+
+  if (statsCheck.tier === 'LOW_RELIABILITY') {
+    avoid = true;
+    avoidReason =
+      avoidReason ??
+      `Statistically below break-even (${(statsCheck.breakEven01 * 100).toFixed(1)}% needed at ${payoutPct}% payout)`;
+    scoreDelta -= 10;
+  }
+
   return {
     scoreDelta,
     avoid,
     avoidReason,
     planSummary,
     knowledgeTag,
+    verificationTier: statsCheck.tier,
+    breakEvenWinRatePct: Number((statsCheck.breakEven01 * 100).toFixed(1)),
+    wilsonLowerPct: Number((statsCheck.wilsonLower * 100).toFixed(1)),
+    expectedValuePerUnit: statsCheck.ev,
   };
 }

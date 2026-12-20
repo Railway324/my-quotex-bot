@@ -27,6 +27,7 @@ import { registerPyQuotexSniper } from './pyquotexSniper.ts';
 import { registerOtcQuantRoutes } from './otcQuantRoutes.ts';
 import { analyzeOtcMarket } from '../engine/strategies.ts';
 import { evaluateEnhancedOtcConfluence } from '../engine/otcCandlePatterns.ts';
+import { evaluateOtcBlueprintSnapshot } from '../engine/otcBlueprintEngine.ts';
 
 const REQUEST_TIMEOUT_MS = 12_000;
 const HISTORY_TIMEOUT_MS = 15_000;
@@ -956,6 +957,40 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       structure,
     });
 
+    const proposedForBlueprint: 'CALL' | 'PUT' | 'WAIT' =
+      patternSignal && !patternSignal.blockedByTrap && patternSignal.sequenceMatched && patternSignal.direction !== 'NEUTRAL'
+        ? patternSignal.direction === 'UP'
+          ? 'CALL'
+          : 'PUT'
+        : card.bias === 'UP'
+        ? 'CALL'
+        : card.bias === 'DOWN'
+        ? 'PUT'
+        : patternSignal && !patternSignal.blockedByTrap && patternSignal.direction !== 'NEUTRAL'
+        ? patternSignal.direction === 'UP'
+          ? 'CALL'
+          : 'PUT'
+        : 'WAIT';
+
+    const payoutQuery = Number(req.query.payout ?? 80);
+    const blueprint = evaluateOtcBlueprintSnapshot({
+      candles: converted.candles,
+      periodSec: period,
+      cutoffSec: nowSec,
+      payoutPct: Number.isFinite(payoutQuery) && payoutQuery > 0 ? payoutQuery : 80,
+      proposedDirection: proposedForBlueprint,
+      structure,
+      trends: {
+        '1m': card.trends.m1,
+        '5m': card.trends.m5,
+        '15m': card.trends.m15,
+        '30m': card.trends.m30,
+        '1h': card.trends.h1,
+        '4h': card.trends.h4,
+      },
+      rsiValue: card.indicators.rsi9,
+    });
+
     const latestBar = converted.candles[converted.candles.length - 1];
     const prevBar = converted.candles.length >= 2 ? converted.candles[converted.candles.length - 2] : undefined;
     const latestClose = latestBar?.close ?? null;
@@ -973,6 +1008,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       signal,
       analysis: analysisSummary,
       patternSignal,
+      blueprint,
     });
   });
 

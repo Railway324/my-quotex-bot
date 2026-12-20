@@ -7,6 +7,7 @@ export const FUNNEL_PHASE2_END_MS = 7 * 60 * 1000; // Next 4 min (3->7): Elimina
 export const GUARANTEE_TRIGGER_MS = 9 * 60 * 1000; // Final minute of 10m cycle
 export const EARLY_HIGH_ACCURACY_MIN_SCORE = 74;
 export const MIN_PAYOUT_THRESHOLD = 77;
+export const AUTO_RESELECT_MARKET_COUNT = 8;
 export const MTG_STAKE_MULTIPLIER = 2.2;
 
 export interface MarketScanCandidate {
@@ -41,6 +42,19 @@ export interface MarketScanCandidate {
   knowledgeAvoid?: boolean;
   knowledgeAvoidReason?: string | null;
   knowledgePlan?: string;
+  // Quantitative Blueprint Intelligence (optional additive metadata)
+  blueprintDirection?: 'CALL' | 'PUT' | 'NO_TRADE';
+  blueprintScore?: number;
+  blueprintConflictScore?: number;
+  blueprintAlignedGroups?: number;
+  blueprintHardVetoes?: string[];
+  blueprintReasonCodes?: string[];
+  blueprintVolState?: 'LOW' | 'NORMAL' | 'HIGH' | 'EXTREME';
+  blueprintSrObstruction?: boolean;
+  blueprintOverextended?: boolean;
+  blueprintSmcSummary?: string;
+  blueprintPatternNames?: string[];
+  blueprintSummary?: string;
 }
 
 export interface RankedOtcCandidate extends MarketScanCandidate {
@@ -87,6 +101,23 @@ export function filterMarketsByMinPayout(
   }
 
   return { kept, dropped };
+}
+
+/**
+ * Selects the first `count` open markets meeting the minimum payout threshold,
+ * ordered by open status first and payout descending (matching the UI Top 8 order).
+ */
+export function pickTopEligibleMarkets(
+  markets: PyQuotexMarketItem[],
+  count = AUTO_RESELECT_MARKET_COUNT,
+  minPayout = MIN_PAYOUT_THRESHOLD
+): string[] {
+  const limit = Math.max(1, Math.floor(count));
+  return [...markets]
+    .filter((m) => m.isOpen && (m.payout1m === null || m.payout1m >= minPayout))
+    .sort((a, b) => (b.payout1m ?? 0) - (a.payout1m ?? 0))
+    .slice(0, limit)
+    .map((m) => m.symbol);
 }
 
 export function computeCandidateAccuracy(c: MarketScanCandidate): RankedOtcCandidate | null {
@@ -148,6 +179,25 @@ export function computeCandidateAccuracy(c: MarketScanCandidate): RankedOtcCandi
     score -= 16;
   }
 
+  // Quantitative Blueprint intelligence adjustments (keeps score grounded & reduces false positives)
+  const hardVetoCount = c.blueprintHardVetoes?.length ?? 0;
+  if (hardVetoCount > 0) {
+    score -= Math.min(24, hardVetoCount * 10);
+  } else if (c.blueprintDirection === resolvedDirection) {
+    score += 4;
+  }
+  if (typeof c.blueprintAlignedGroups === 'number') {
+    if (c.blueprintAlignedGroups >= 4) score += 5;
+    else if (c.blueprintAlignedGroups === 3) score += 2.5;
+  }
+  if (typeof c.blueprintConflictScore === 'number') {
+    if (c.blueprintConflictScore >= 0.45) score -= 12;
+    else if (c.blueprintConflictScore >= 0.3) score -= 5;
+  }
+  if (c.blueprintSrObstruction) score -= 9;
+  if (c.blueprintOverextended) score -= 9;
+  if (c.blueprintVolState === 'EXTREME') score -= 14;
+
   // Stability score for 10m funnel market selection (prefers clean structure, non-trap, good payout, AI-proven)
   let stabilityScore = 50;
   if (c.volatilityRegime === 'HEALTHY') stabilityScore += 18;
@@ -161,6 +211,10 @@ export function computeCandidateAccuracy(c: MarketScanCandidate): RankedOtcCandi
   else stabilityScore -= 20;
   if (typeof c.knowledgeScoreDelta === 'number') stabilityScore += c.knowledgeScoreDelta;
   if (c.knowledgeAvoid) stabilityScore -= 20;
+  if (hardVetoCount > 0) stabilityScore -= Math.min(26, hardVetoCount * 12);
+  if (c.blueprintVolState === 'EXTREME') stabilityScore -= 18;
+  if (typeof c.blueprintConflictScore === 'number' && c.blueprintConflictScore >= 0.45) stabilityScore -= 14;
+  if (typeof c.blueprintAlignedGroups === 'number' && c.blueprintAlignedGroups >= 4) stabilityScore += 8;
 
   const accuracyScore = Number(Math.max(10, Math.min(98, score)).toFixed(1));
   return {
@@ -180,8 +234,10 @@ export function rankOtcCandidates(candidates: MarketScanCandidate[]): RankedOtcC
     if (res) scored.push(res);
   }
   scored.sort((a, b) => {
-    const aReady = !a.blockedByTrap && !a.knowledgeAvoid && a.direction !== 'WAIT';
-    const bReady = !b.blockedByTrap && !b.knowledgeAvoid && b.direction !== 'WAIT';
+    const aHasVeto = (a.blueprintHardVetoes?.length ?? 0) > 0;
+    const bHasVeto = (b.blueprintHardVetoes?.length ?? 0) > 0;
+    const aReady = !a.blockedByTrap && !a.knowledgeAvoid && !aHasVeto && a.direction !== 'WAIT';
+    const bReady = !b.blockedByTrap && !b.knowledgeAvoid && !bHasVeto && b.direction !== 'WAIT';
     if (aReady !== bReady) return Number(bReady) - Number(aReady);
     if (b.accuracyScore !== a.accuracyScore) return b.accuracyScore - a.accuracyScore;
     if (b.stabilityScore !== a.stabilityScore) return b.stabilityScore - a.stabilityScore;
@@ -321,6 +377,13 @@ export function evaluateTenMinFunnel(input: {
 
 export function formatCountdown(ms: number): string {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function formatElapsedTimer(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
@@ -692,16 +755,21 @@ export function computeWallClockTenMinWindow(
 ): WallClockTenMinWindow {
   let blockId: number;
   let blockStartMs: number;
-  if (typeof sessionStartMs === 'number' && Number.isFinite(sessionStartMs) && nowMs >= sessionStartMs) {
-    blockId = Math.floor((nowMs - sessionStartMs) / TEN_MIN_WINDOW_MS);
-    blockStartMs = sessionStartMs + blockId * TEN_MIN_WINDOW_MS;
+  if (typeof sessionStartMs === 'number' && Number.isFinite(sessionStartMs)) {
+    if (nowMs < sessionStartMs) {
+      blockId = 0;
+      blockStartMs = sessionStartMs;
+    } else {
+      blockId = Math.floor((nowMs - sessionStartMs) / TEN_MIN_WINDOW_MS);
+      blockStartMs = sessionStartMs + blockId * TEN_MIN_WINDOW_MS;
+    }
   } else {
     blockStartMs = Math.floor(nowMs / TEN_MIN_WINDOW_MS) * TEN_MIN_WINDOW_MS;
     blockId = Math.floor(blockStartMs / TEN_MIN_WINDOW_MS);
   }
   const blockEndMs = blockStartMs + TEN_MIN_WINDOW_MS;
   const elapsedMs = Math.max(0, nowMs - blockStartMs);
-  const remainingMs = Math.max(0, blockEndMs - nowMs);
+  const remainingMs = Math.max(0, Math.min(TEN_MIN_WINDOW_MS, blockEndMs - Math.max(nowMs, blockStartMs)));
   const nowSec = Math.floor(nowMs / 1000);
   const secInMinute = nowSec % 60;
   const targetEntryTimeSec = Math.floor(nowSec / 60) * 60 + 60;
@@ -884,15 +952,17 @@ export function evaluateWallClockScheduler(
       };
     }
 
-    // Fire when champion isn't blocked by strict hammer/doji trap, OR on final guarantee minute
+    // Fire when champion isn't blocked by strict hammer/doji/blueprint hard veto, OR on final guarantee minute
+    const championHasHardVeto = (championCand.blueprintHardVetoes?.length ?? 0) > 0;
     const isQualityReady =
       (!championCand.blockedByTrap &&
         !championCand.knowledgeAvoid &&
+        !championHasHardVeto &&
         championCand.direction !== 'WAIT' &&
         (championCand.sequenceMatched ||
           championCand.validForSignal ||
           championCand.accuracyScore >= 70)) ||
-      (window.inGuaranteeMinute && !championCand.blockedByTrap);
+      (window.inGuaranteeMinute && !championCand.blockedByTrap && championCand.blueprintVolState !== 'EXTREME');
 
     if (isQualityReady) {
       return {
@@ -936,9 +1006,16 @@ export function evaluateWallClockScheduler(
     const freshRanked = ranked.filter(
       (r) => !input.existingSignalKeys.has(`${r.symbol}:${entryTimeSec}`) && r.payout >= MIN_PAYOUT_THRESHOLD
     );
-    // Prefer trap-free market first; fallback to highest-scored fresh market to honor 1m signal guarantee
+    // Prefer blueprint-clean & trap-free market first; fallback to highest-scored fresh market to honor 1m signal guarantee
+    const bestCleanBlueprint = freshRanked.find(
+      (r) =>
+        !r.blockedByTrap &&
+        !r.knowledgeAvoid &&
+        (r.blueprintHardVetoes?.length ?? 0) === 0 &&
+        r.direction !== 'WAIT'
+    );
     const bestNonTrap = freshRanked.find((r) => !r.blockedByTrap && !r.knowledgeAvoid && r.direction !== 'WAIT');
-    const best = bestNonTrap ?? freshRanked[0] ?? null;
+    const best = bestCleanBlueprint ?? bestNonTrap ?? freshRanked[0] ?? null;
     if (best) {
       return {
         window,
@@ -981,6 +1058,7 @@ export function evaluateWallClockScheduler(
         r.payout >= MIN_PAYOUT_THRESHOLD &&
         !r.blockedByTrap &&
         !r.knowledgeAvoid &&
+        (r.blueprintHardVetoes?.length ?? 0) === 0 &&
         r.direction !== 'WAIT' &&
         (r.sequenceMatched || r.validForSignal || r.accuracyScore >= minAutoScore)
     ) ?? null;

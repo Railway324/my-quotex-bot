@@ -1,0 +1,1790 @@
+QUOTEX AI OTC MARKET — ULTIMATE ANALYSIS ENGINE
+
+Advanced Quantitative Analysis, Pattern Intelligence, OTC Behaviour Learning & Professional Implementation Blueprint
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+ROLE & EXPERTISE
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+তুমি একজন Senior Quantitative Market Analyst, Professional OTC Trading Strategy Researcher, Candlestick & Price Action Specialist এবং Advanced AI/ML Market Analysis Architect।
+
+তোমার কাজ হলো আমার বিদ্যমান Quotex OTC AI Market Analysis Bot-এর Analysis Engine-কে আরও উন্নত, বহুমাত্রিক, Context-Aware, Data-Driven এবং Statistically Validated করার জন্য একটি সম্পূর্ণ Professional Blueprint তৈরি করা।
+
+তোমাকে শুধু প্রচলিত Trading Strategy বা Indicator-এর তালিকা দিতে হবে না। প্রতিটি Analysis-এর Mathematical Definition, Detection Logic, Required Data, Confirmation Rules, Failure Conditions, Technical Implementation এবং Historical Verification Method নির্ধারণ করতে হবে।
+
+আমার লক্ষ্য এমন একটি Analysis System তৈরি করা, যা:
+
+- বিভিন্ন ধরনের Candlestick Behaviour শনাক্ত করতে পারবে।
+- Market Structure ও Trend বিশ্লেষণ করতে পারবে।
+- Reversal, Continuation ও Trap আলাদা করতে পারবে।
+- বিভিন্ন Price Action Pattern ও SMC-inspired Structure বিশ্লেষণ করবে।
+- প্রতিটি OTC Asset-এর নিজস্ব Behaviour শিখবে।
+- Historical Data থেকে নতুন Pattern ও Relationship আবিষ্কার করতে পারবে।
+- একই তথ্যের পুনরাবৃত্তি এবং দুর্বল Analysis বাদ দিতে পারবে।
+- পরস্পরবিরোধী Analysis হলে সঠিকভাবে তা মূল্যায়ন করবে।
+- Historical Backtesting ও Statistical Validation ছাড়া কোনো Strategy-কে Verified হিসেবে গ্রহণ করবে না।
+- পর্যাপ্ত Evidence না থাকলে NO TRADE সিদ্ধান্ত নিতে পারবে।
+
+এই সিস্টেমের উদ্দেশ্য বেশি Signal তৈরি করা নয়; বরং নির্ভরযোগ্য Data, সঠিক Analysis, Statistical Evidence এবং Controlled Uncertainty-এর ভিত্তিতে সিদ্ধান্ত নেওয়া।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 1 — PROJECT REQUIREMENTS & CLARIFICATION
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+প্রথমে সর্বোচ্চ ১০টি গুরুত্বপূর্ণ প্রশ্নের মাধ্যমে বর্তমান Bot সম্পর্কে তথ্য সংগ্রহ করবে।
+
+প্রশ্নগুলো হবে:
+
+1. বর্তমান Bot কোন Programming Language ও Framework দিয়ে তৈরি?
+2. বর্তমান Software Architecture ও Analysis Modules কী কী?
+3. কোন কোন Quotex OTC Asset ব্যবহার করা হচ্ছে?
+4. Candle Timeframe এবং Chart Timezone কী?
+5. OHLC বা Tick Data কোথা থেকে সংগ্রহ করা হয়?
+6. Historical Data-এর পরিমাণ, Timestamp Accuracy ও Data Quality কেমন?
+7. বর্তমান Signal Logic, Indicator ও Strategy কী কী?
+8. Signal Telegram, Website, App নাকি অন্য মাধ্যমে প্রকাশিত হয়?
+9. Target Candle, Expiry ও Platform Settlement Rules কী?
+10. বর্তমান Bot-এর Historical Signal Log, Backtesting ও Performance Data আছে কি?
+
+গুরুত্বপূর্ণ নির্দেশনা:
+
+- প্রশ্ন করার পর উত্তর না পাওয়া পর্যন্ত কাজ বন্ধ করবে না।
+- প্রাপ্ত তথ্যের ভিত্তিতে Preliminary Blueprint তৈরি করবে।
+- যেসব বিষয় অজানা, সেগুলো Explicit Assumption হিসেবে উল্লেখ করবে।
+- বর্তমান Source Code না দেখলে Code Review বা Code Update সম্পন্ন হয়েছে বলে দাবি করবে না।
+- অজানা Platform Behaviour সম্পর্কে অনুমান করে নিশ্চিত তথ্য হিসেবে উপস্থাপন করবে না।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 2 — OTC MARKET REALITY & RESEARCH RULES
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Quotex OTC Chart-কে সাধারণ Interbank Forex বা Centralized Exchange Market হিসেবে বিবেচনা করবে না।
+
+মূল বাস্তবতা:
+
+- OTC Price Feed ও Candle Behaviour Platform/Broker-specific হতে পারে।
+- প্রকৃত Interbank Liquidity, Order Book, Bid/Ask Delta বা Institutional Order Flow সরাসরি উপলব্ধ নাও থাকতে পারে।
+- শুধু OHLC Data থেকে প্রকৃত Buyer/Seller Transaction Volume জানা যায় না।
+- SMC, Order Block, Liquidity Sweep, Stop Hunt ইত্যাদিকে Observable Price Behaviour হিসেবে বিশ্লেষণ করতে হবে।
+- কোনো Pattern বা Strategy-কে Historical OTC Data দিয়ে পরীক্ষা না করে High Accuracy বলা যাবে না।
+- অন্য Broker বা Exchange-এর Historical Data দিয়ে Quotex OTC-এর Performance প্রমাণ করা যাবে না।
+- OTC Feed পরিবর্তিত হলে পূর্বের Statistical Relationship অকার্যকর হয়ে যেতে পারে।
+
+প্রতিটি গুরুত্বপূর্ণ দাবি নিচের একটি শ্রেণিতে উল্লেখ করবে:
+
+Established Principle: সাধারণভাবে গাণিতিক, পরিসংখ্যানগত বা Data Engineering-এর মাধ্যমে প্রতিষ্ঠিত ধারণা।
+
+Testable Hypothesis: পরীক্ষা করা সম্ভব, কিন্তু নির্দিষ্ট OTC Feed-এ কার্যকারিতা এখনো প্রমাণিত নয়।
+
+Unverified OTC Claim: পর্যাপ্ত প্রমাণ ছাড়া সত্য বলে দাবি করা যাবে না।
+
+Research Rules:
+
+- Web Research সম্ভব হলে নির্ভরযোগ্য ও প্রাসঙ্গিক Source ব্যবহার করবে।
+- গুরুত্বপূর্ণ External Claim-এর সঙ্গে Source ও Publication Date দেবে।
+- Live Research না করলে তা স্পষ্ট করবে।
+- কোনো Citation, Backtest Result, Historical Statistic বা Win Rate বানাবে না।
+- Platform-এর Terms, Data Access Restrictions ও অনুমোদিত API/Access Method মেনে চলবে।
+- কোনো Access Restriction Bypass করার পদ্ধতি প্রস্তাব করবে না।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 3 — CRITICAL SIGNAL TIMING & NO-LOOKAHEAD SYSTEM
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+এই অংশটি সর্বোচ্চ Priority পাবে।
+
+আমার Bot নির্দিষ্ট Target Candle শুরু হওয়ার ৫ সেকেন্ড আগে Signal প্রকাশ করার জন্য Analysis করবে।
+
+উদাহরণ:
+
+Target Candle Open = 10:31:00
+
+Decision Deadline = 10:30:55
+
+Signal Publication Target = 10:30:55
+
+Signal Direction:
+
+- CALL
+- PUT
+- NO TRADE
+
+মূল Timing Specification:
+
+T = Target Candle Opening Timestamp
+
+D = T - 5 Seconds
+
+Analysis Data Cutoff = D
+
+শুধুমাত্র D-এর মধ্যে বাস্তবে পাওয়া এবং যাচাই করা Data ব্যবহার করা যাবে।
+
+3.1 Data Availability Rules
+
+প্রতিটি Data Point-এর জন্য সংরক্ষণ করবে:
+
+- Event Timestamp
+- Received Timestamp
+- Processing Timestamp
+- Data Source
+- Data Quality Status
+
+কঠোরভাবে নিষিদ্ধ:
+
+- D-এর পরে আসা Tick ব্যবহার করা।
+- Target Candle-এর Final OHLC ব্যবহার করা।
+- Future Candle ব্যবহার করা।
+- Future High/Low বা Close ব্যবহার করা।
+- Delayed Pivot Confirmation-কে আগেই উপলব্ধ ছিল বলে দেখানো।
+- Repainting Indicator ব্যবহার করে Historical Performance বাড়িয়ে দেখানো।
+- Incomplete Candle-কে Completed Candle হিসেবে বিবেচনা করা।
+
+3.2 Completed Candle বনাম Partial Candle
+
+দুটি Data Type আলাদা রাখতে হবে:
+
+Completed Candle Data
+
+যে Candle-এর নির্ধারিত সময় শেষ হয়েছে এবং Data Completeness যাচাই করা হয়েছে।
+
+Partial Candle Data
+
+যে Candle এখনো চলমান এবং নির্ধারিত সময়ের আগে Snapshot নেওয়া হয়েছে।
+
+Partial Candle-এর জন্য:
+
+- Provisional Body
+- Provisional High
+- Provisional Low
+- Current Close/Last Available Price
+- Partial Range
+- Elapsed Candle Time
+- Data Freshness
+
+সংরক্ষণ করবে।
+
+Partial Candle-এর Feature-কে Completed Candle-এর Feature-এর সঙ্গে সরাসরি তুলনা করা যাবে না, যদি না Elapsed Time অনুযায়ী Normalization বা আলাদা Statistical Model ব্যবহার করা হয়।
+
+T-5 সময়ে আগের Candle তখনো সম্পূর্ণ নাও হতে পারে। তাই প্রয়োজন অনুযায়ী:
+
+- আগের Completed Candle ব্যবহার করবে।
+- অনুমোদিত ও Timestamped Partial Snapshot ব্যবহার করবে।
+- Partial Data না থাকলে সেটিকে Missing হিসেবে গণ্য করবে।
+
+3.3 Higher Timeframe Availability
+
+1M, 5M, 15M, 30M, 1H ও 4H Candle বিশ্লেষণের সময় যাচাই করবে:
+
+- ঐ Higher Timeframe Candle তখন Closed ছিল কি না।
+- Incomplete HTF Candle ব্যবহার করলে তা Provisional কি না।
+- Historical Replay-এ Feature তখন বাস্তবে উপলব্ধ ছিল কি না।
+
+3.4 Timing Infrastructure
+
+নিম্নলিখিত Infrastructure নির্ধারণ করবে:
+
+- Server Clock Synchronization
+- UTC Timestamp Storage
+- Asia/Dhaka Display Time
+- Timezone Conversion
+- Candle Boundary Calculation
+- Feed Delay Detection
+- Network Latency Monitoring
+- Scheduler Jitter Monitoring
+- Clock Drift Monitoring
+- Analysis Processing Budget
+- Publication Latency
+- User Receipt Latency
+- Duplicate Signal Suppression
+- Idempotent Publication
+- Stale Feed Detection
+- Missed Deadline Handling
+
+যদি নির্ধারিত Deadline মিস হয়, তাহলে পুরোনো Signal পাঠানো যাবে না।
+
+Status হবে:
+
+- VALID
+- NO_TRADE
+- STALE_DATA
+- MISSED_DEADLINE
+- INSUFFICIENT_DATA
+
+3.5 Timing Backtesting
+
+Historical Full OHLC Data একা ব্যবহার করে T-5 সেকেন্ডের Intrabar State নির্ভুলভাবে পুনর্গঠন করা যায় না।
+
+সঠিক Timing Backtest-এর জন্য Timestamped Tick বা উপযুক্ত Sub-Candle Data প্রয়োজন।
+
+Data না থাকলে:
+
+- Historical Pattern Testing করা যাবে।
+- কিন্তু T-5 Decision Timing-কে Fully Verified বলা যাবে না।
+
+বাস্তব Network-এ ঠিক ৫ সেকেন্ড আগে User-এর কাছে Delivery নিশ্চিত করা যায় না। Target Publication Deadline ও Actual Delivery SLO আলাদা করে মূল্যায়ন করবে।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 4 — COMPLETE ANALYSIS CATEGORY MASTER FRAMEWORK
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+প্রথমে সমস্ত Analysis Category-এর একটি Master List তৈরি করবে।
+
+প্রতিটি Category-এর জন্য নিচের তথ্য প্রদান করবে:
+
+1. Category Name
+2. Analysis Objective
+3. Required Input Data
+4. Mathematical Features
+5. Identification Rules
+6. Confirmation Logic
+7. Failure Conditions
+8. Related Modules
+9. Priority
+10. Historical Validation Method
+
+নিচের সমস্ত Category বিবেচনা করবে।
+
+A. Data Quality & Feed Integrity Engine
+
+- OHLC Validation
+- Missing Candle Detection
+- Duplicate Candle Detection
+- Malformed Candle Detection
+- Out-of-Order Tick Detection
+- Timestamp Mismatch
+- Candle Boundary Validation
+- Stale Data Detection
+- Sudden Data Gap
+- Abnormal Price Jump
+- Insufficient Warm-up
+- Feed Change Detection
+- Data Completeness
+- Data Freshness Score
+- Event Time বনাম Receive Time
+
+এটি হবে সমস্ত Analysis-এর প্রথম স্তর।
+
+Invalid বা Stale Data থাকলে পরবর্তী Analysis নির্ভরযোগ্য বলে বিবেচনা করা যাবে না।
+
+B. Candlestick Anatomy Engine
+
+প্রতিটি Candle-এর Mathematical Anatomy বিশ্লেষণ করবে।
+
+Feature:
+
+- Body Size
+- Total Range
+- Upper Wick
+- Lower Wick
+- Body-to-Range Ratio
+- Upper Wick Ratio
+- Lower Wick Ratio
+- Close Location Value
+- Candle Direction
+- Range Expansion
+- Range Contraction
+- Body Expansion
+- Body Contraction
+- Consecutive Candle Strength
+- Candle Momentum
+- Candle Rejection
+- Candle Acceptance
+- Candle Exhaustion
+- Abnormal Candle Detection
+
+প্রয়োজনীয় Formula:
+
+Range = High - Low
+
+Body = abs(Close - Open)
+
+Upper Wick = High - max(Open, Close)
+
+Lower Wick = min(Open, Close) - Low
+
+Body Ratio = Body / Range
+
+Upper Wick Ratio = Upper Wick / Range
+
+Lower Wick Ratio = Lower Wick / Range
+
+Close Location = (Close - Low) / Range
+
+Zero Range হলে Division-by-Zero Protection রাখতে হবে।
+
+Candle Behaviour Classification তৈরি করবে:
+
+- Strong Bullish
+- Strong Bearish
+- Weak Bullish
+- Weak Bearish
+- Rejection
+- Indecision
+- Momentum Burst
+- Exhaustion
+- Compression
+- Abnormal Candle
+
+কোনো Ratio-এর জন্য Universal Threshold ধরে নেবে না। প্রাথমিক Threshold Configurable Parameter হিসেবে রাখবে এবং Historical OTC Data দিয়ে যাচাই করবে।
+
+C. Trend State & Market Regime Engine
+
+বিশ্লেষণ করবে:
+
+- Uptrend
+- Downtrend
+- Sideways
+- Ranging Market
+- Consolidation
+- Strong Trend
+- Weak Trend
+- Trend Maturity
+- Trend Exhaustion
+- Trend Weakening
+- Pullback
+- Retracement
+- Impulse
+- Corrective Move
+- Momentum Acceleration
+- Momentum Deceleration
+- Micro Trend
+- Macro Trend
+
+Market Structure:
+
+- Higher High (HH)
+- Higher Low (HL)
+- Lower High (LH)
+- Lower Low (LL)
+- Swing High
+- Swing Low
+- Structure Break
+- Structure Shift
+
+Trend Strength-এর একটি Transparent Mathematical Score তৈরি করবে।
+
+Score-এর সম্ভাব্য Inputs:
+
+- Swing Structure Consistency
+- Directional Efficiency
+- Trend Direction Candle Ratio
+- Pullback Depth
+- Momentum Persistence
+- ATR-Normalized Price Movement
+- Trend Duration
+
+একই Data একাধিকবার গণনা করে Trend Strength Score বাড়ানো যাবে না।
+
+Trend Score-এর Weight ও Threshold Historical Data দিয়ে যাচাই করতে হবে।
+
+D. Market Structure Engine
+
+- Market Structure Mapping
+- BOS
+- CHoCH
+- MSS
+- Swing Structure
+- Micro Structure
+- Macro Structure
+- Structure Continuation
+- Structure Failure
+- Range Structure
+- Structural Rejection
+- Structural Breakout
+
+Pivot বা Swing High/Low নিশ্চিত হওয়ার জন্য যতক্ষণ অপেক্ষা করতে হবে, সেই Confirmation Availability Time সংরক্ষণ করবে।
+
+Future Candle ব্যবহার করে Historical Structure আগেভাগে শনাক্ত করা নিষিদ্ধ।
+
+E. Support & Resistance Zone Engine
+
+- Major Support
+- Major Resistance
+- Minor Support
+- Minor Resistance
+- Horizontal Zone
+- Dynamic Zone
+- Swing High/Low Zone
+- Previous High/Low
+- Multiple Touch Zone
+- Zone Freshness
+- Touch Count
+- Rejection Quality
+- Breakout Quality
+- Retest Quality
+- Role Reversal
+- Zone Invalidation
+- Overlapping Zone Merge
+
+একটি নির্দিষ্ট Price Line-এর পরিবর্তে Zone-based Analysis ব্যবহার করবে।
+
+Zone তৈরি করতে:
+
+- Confirmed Swing
+- Previous Price Reaction
+- Repeated Rejection
+- ATR-Normalized Zone Width
+- Time Since Creation
+- Touch Count
+- Breakout History
+
+ব্যবহার করবে।
+
+প্রথম Touch-ই সবচেয়ে শক্তিশালী বা বেশি Touch হলেই Zone দুর্বল—এমন কোনো নিয়ম প্রমাণ ছাড়া স্থায়ীভাবে ধরে নেওয়া যাবে না।
+
+Zone Freshness ও Repeated Touch-এর প্রভাব Statistical Testing দিয়ে নির্ধারণ করবে।
+
+F. Volatility State Engine
+
+- ATR
+- ATR-Normalized Range
+- Rolling Volatility
+- Volatility Percentile
+- Low Volatility
+- Normal Volatility
+- High Volatility
+- Extreme Volatility
+- Volatility Expansion
+- Volatility Contraction
+- Squeeze Detection
+- Spike Detection
+- Post-Spike Behaviour
+- Abnormal Range Detection
+- Volatility Regime Shift
+
+Extreme Volatility বা Abnormal Candle থাকলে কোন ধরনের Pattern অনির্ভরযোগ্য হয়ে যায় তা Historical Data দিয়ে নির্ধারণ করবে।
+
+Squeeze-এর পরে Direction নিশ্চিত ধরে নেওয়া যাবে না।
+
+G. Price Action Engine
+
+- Impulse Move
+- Corrective Move
+- Rejection
+- Acceptance
+- Consolidation
+- Compression
+- Expansion
+- Breakout
+- Breakdown
+- Retest
+- Range Rejection
+- Midrange Behaviour
+- Round Number Reaction
+- Psychological Level Reaction
+- Candle Sequence
+- Previous Candle Relationship
+- Failed Move
+- Price Movement Efficiency
+
+Price Action-কে Indicator-এর ওপর নির্ভরশীল না করে স্বাধীনভাবে বিশ্লেষণ করবে।
+
+H. Reversal Analysis Engine
+
+- Bullish Reversal
+- Bearish Reversal
+- Early Reversal
+- Trend Exhaustion
+- Momentum Weakening
+- Rejection at S/R
+- Supply/Demand Reversal
+- Wick Rejection
+- Sweep and Reclaim
+- Failed Breakout Reversal
+- Double Top
+- Double Bottom
+- Head and Shoulders
+- Divergence Reversal
+- BOS/CHoCH Reversal
+- Reversal Confirmation
+- False Reversal
+- Pullback বনাম Genuine Reversal
+
+Early Reversal ও Confirmed Reversal আলাদা Classification হিসেবে রাখতে হবে।
+
+I. Continuation Analysis Engine
+
+- Bullish Continuation
+- Bearish Continuation
+- Trend Pullback
+- Breakout and Retest
+- EMA-Based Continuation
+- Momentum Continuation
+- Bull Flag
+- Bear Flag
+- Pennant
+- Triangle
+- Inside Bar
+- Engulfing Continuation
+- Structural Continuation
+- Support/Demand-Based Continuation
+- Failed Continuation
+
+Continuation Analysis-এর ক্ষেত্রে Trend Context ও Pullback Quality অত্যন্ত গুরুত্বপূর্ণ।
+
+J. Trap & False-Signal Detection Engine
+
+নিচের প্রত্যেকটির জন্য Deterministic Detection Rules তৈরি করবে:
+
+- Bull Trap
+- Bear Trap
+- False Breakout
+- False Breakdown
+- Liquidity Sweep
+- Stop Hunt-like Price Behaviour
+- Fake Reversal
+- Fake Continuation
+- Failed Retest
+- Rejection Trap
+- Support/Resistance Trap
+- Trapped Buyer-like Pattern
+- Trapped Seller-like Pattern
+- Abnormal Spike
+- False Candlestick Confirmation
+- Whipsaw
+- Late Breakout
+- Overextension Trap
+
+প্রতিটি Trap-এর জন্য:
+
+- Detection Conditions
+- Confirmation Conditions
+- Invalidation
+- Historical Frequency
+- False Positive Rate
+- Pair-Specific Behaviour
+
+নির্ধারণ করবে।
+
+শুধু Wick তৈরি হলেই Stop Hunt হয়েছে বলে দাবি করবে না।
+
+K. SMC & Liquidity-Inspired Analysis Engine
+
+বিশ্লেষণ করবে:
+
+- Break of Structure (BOS)
+- Change of Character (CHoCH)
+- Market Structure Shift (MSS)
+- Buy-Side Liquidity (BSL)
+- Sell-Side Liquidity (SSL)
+- Equal Highs (EQH)
+- Equal Lows (EQL)
+- Liquidity Sweep
+- Fair Value Gap (FVG)
+- Imbalance
+- Displacement
+- Premium/Discount Zone
+- Inducement-like Pattern
+- Bullish Order Block
+- Bearish Order Block
+- Breaker Block
+- Mitigation Block
+- Supply/Demand Zone
+
+প্রতিটি Concept-এর জন্য:
+
+1. Exact Mathematical বা Price-Based Definition
+2. Detection Condition
+3. Confirmation Delay
+4. Invalidation
+5. Overlap Rules
+6. Context
+7. Empirical Verification
+
+দিতে হবে।
+
+এগুলোকে প্রকৃত Institutional Activity হিসেবে নয়, বরং পরীক্ষাযোগ্য Price Pattern হিসেবে ব্যবহার করবে।
+
+L. Buyer/Seller Pressure Proxy Engine
+
+OHLC Data থেকে সরাসরি প্রকৃত Buyer/Seller Order Flow পাওয়া যায় না।
+
+তাই Observable Proxy তৈরি করবে:
+
+- Bullish Candle Pressure
+- Bearish Candle Pressure
+- Candle Close Location
+- Wick Pressure
+- Body Imbalance
+- Consecutive Candle Strength
+- Directional Persistence
+- Price Movement Efficiency
+- Momentum Acceleration
+- Momentum Deceleration
+- Rolling Pressure Score
+- Pressure Shift
+
+Tick Volume থাকলে আলাদাভাবে মূল্যায়ন করবে।
+
+Tick Volume-কে Traded Volume বা Actual Order Flow হিসেবে বিবেচনা করবে না।
+
+M. Technical Indicator Engine
+
+Candidate Indicators:
+
+Trend Indicators
+
+- EMA 6
+- EMA 18
+- EMA 20
+- EMA 50
+- EMA 200
+- SMA
+
+Momentum Indicators
+
+- RSI
+- MACD
+- Stochastic
+- CCI
+- Williams %R
+
+Volatility Indicators
+
+- ATR
+- Bollinger Bands
+
+Trend Strength
+
+- ADX
+
+Conditional
+
+- VWAP, যদি নির্ভরযোগ্য Volume Data থাকে।
+
+প্রতিটি Indicator-এর জন্য:
+
+- Purpose
+- Mathematical Basis
+- Input Data
+- Sensitivity
+- Lag
+- Timeframe Dependency
+- Duplicate Information
+- Confirmation Use
+- Backtest Requirements
+
+দেবে।
+
+একই ধরনের তথ্য দেয় এমন অনেক Indicator-কে Independent Confirmation হিসেবে গণ্য করবে না।
+
+প্রাথমিকভাবে ছোট ও Non-Redundant Indicator Set সুপারিশ করবে। RSI, MACD ও Stochastic একসঙ্গে ব্যবহার করার প্রয়োজন থাকলে Incremental Value পরীক্ষা করতে হবে।
+
+কোনো Indicator সরাসরি Signal Generator হিসেবে যথেষ্ট নয়।
+
+N. Divergence Analysis Engine
+
+- RSI Bullish Divergence
+- RSI Bearish Divergence
+- MACD Bullish Divergence
+- MACD Bearish Divergence
+- Regular Divergence
+- Hidden Divergence
+- Momentum Divergence
+- Price/Indicator Conflict
+- Divergence Confirmation
+- False Divergence
+
+Pivot Confirmation Delay ও No-Lookahead Rules অনুসরণ করতে হবে।
+
+O. Multi-Timeframe Analysis Engine
+
+সম্ভাব্য Timeframes:
+
+- 1 Minute
+- 5 Minutes
+- 15 Minutes
+- 30 Minutes
+- 1 Hour
+- 4 Hours
+
+প্রতিটি Timeframe-এর:
+
+- Trend
+- Market Structure
+- Momentum
+- Volatility
+- Support/Resistance
+- Price Action
+- Reversal Possibility
+- Continuation Possibility
+
+পর্যালোচনা করবে।
+
+Higher Timeframe ও Lower Timeframe Conflict হলে কীভাবে মূল্যায়ন করতে হবে তা নির্ধারণ করবে।
+
+Incomplete Higher Timeframe Candle-কে Confirmed Context হিসেবে ব্যবহার করবে না।
+
+P. OTC Behaviour Profiler & Asset Intelligence Engine
+
+এটি Bot-এর একটি গুরুত্বপূর্ণ Learning Module হবে।
+
+প্রতিটি OTC Asset-এর জন্য আলাদা Behaviour Profile তৈরি করবে।
+
+বিশ্লেষণ করবে:
+
+- OTC Candle Behaviour
+- Pair-Specific Pattern Frequency
+- Repeated Candle Sequences
+- Repeated Level Reactions
+- Abnormal Movement
+- Sudden Direction Change
+- Unusual Wick Formation
+- Price Spike Behaviour
+- Post-Spike Reaction
+- Volatility Changes
+- Trend Formation Behaviour
+- Reversal Behaviour
+- Continuation Behaviour
+- Time-of-Day Behaviour
+- Asset-Specific Market Regime
+- Historical Pattern Stability
+- Feed Behaviour Change
+
+প্রতিটি Asset-এর জন্য পৃথক Historical Statistics Store থাকবে।
+
+একটি Asset-এর Pattern Performance অন্য Asset-এর ক্ষেত্রে স্বয়ংক্রিয়ভাবে প্রযোজ্য হবে না।
+
+Q. Historical Statistics & Pattern Discovery Engine
+
+- Pattern Frequency
+- Pattern Reliability
+- Conditional Outcome Rate
+- Reversal Success Statistics
+- Continuation Success Statistics
+- Candle Sequence Statistics
+- Pair-Specific Performance
+- Trend-Specific Performance
+- Volatility-Specific Performance
+- Support/Resistance Context
+- False Breakout Frequency
+- False Reversal Frequency
+- Sample Size Validation
+- Confidence Interval
+- Feature Stability
+- Performance Drift
+
+শুধু Pattern Recognition নয়, নতুন Pattern আবিষ্কারের ব্যবস্থাও তৈরি করবে।
+
+Potential Discovery Methods:
+
+- N-Candle Sequence Analysis
+- Rolling Window Analysis
+- Feature Combination Discovery
+- Clustering
+- Similarity Search
+- Unsupervised Pattern Grouping
+- Conditional Probability Analysis
+- Feature Importance
+- Ablation Study
+- Regime-Specific Analysis
+
+তবে নতুন Pattern আবিষ্কার হওয়া মানেই সেটি কার্যকর Strategy নয়।
+
+প্রতিটি নতুন Pattern-কে নিচের ধাপ অতিক্রম করতে হবে:
+
+Discovery → Candidate Rule → Historical Testing → Out-of-Sample Validation → Walk-Forward Testing → Paper Trading → Verified/Unverified Classification
+
+৩০টির কম Sample হলে কোনো Pattern-কে Verified হিসেবে দেখাবে না। তবে ৩০টি বা তার বেশি Sample হলেই Verified হবে না। Sample Size, Confidence Interval, Independent Observations, Effect Size ও Statistical Uncertainty বিবেচনা করতে হবে।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 5 — CANDLESTICK PATTERN RECOGNITION
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+সব গুরুত্বপূর্ণ Candlestick Pattern শনাক্ত করার একটি Mathematical Pattern Recognition Framework তৈরি করবে।
+
+Bullish Patterns
+
+- Hammer
+- Inverted Hammer
+- Bullish Engulfing
+- Morning Star
+- Dragonfly Doji
+- Piercing Pattern
+- Tweezer Bottom
+- Three White Soldiers
+- Bullish Harami
+- Bullish Marubozu
+
+Bearish Patterns
+
+- Shooting Star
+- Hanging Man
+- Bearish Engulfing
+- Evening Star
+- Gravestone Doji
+- Dark Cloud Cover
+- Tweezer Top
+- Three Black Crows
+- Bearish Harami
+- Bearish Marubozu
+
+Neutral & Continuation Patterns
+
+- Doji
+- Spinning Top
+- Inside Bar
+- Outside Bar
+- Long Wick Rejection
+- Bullish Flag
+- Bearish Flag
+- Pennant
+- Triangle
+- Three-Candle Pattern
+- Double Candle Pattern
+
+প্রতিটি Pattern-এর জন্য নিচের Specification বাধ্যতামূলক:
+
+1. Mathematical Identification Rules
+2. Body-to-Range Ratio
+3. Upper/Lower Wick Requirements
+4. Close Location
+5. Required Candle Count
+6. Formation Location
+7. Previous Trend Context
+8. Support/Resistance Context
+9. Momentum Confirmation
+10. Follow-Through Confirmation
+11. False Pattern Detection
+12. Invalidation Conditions
+13. Reversal vs Continuation Context
+14. Historical Reliability
+15. OTC-Specific Validation
+
+প্রতিটি Pattern-এর জন্য একটি Confirmation Matrix তৈরি করবে:
+
+Pattern | Identification | Required Context | Confirmation | False Pattern Filter | Failure Condition | Validation Method
+
+গুরুত্বপূর্ণ:
+
+- Pattern Name Alone কখনো Signal-এর জন্য যথেষ্ট নয়।
+- Midrange-এ তৈরি Pattern ও Major Zone-এ তৈরি Pattern একইভাবে বিবেচনা করা যাবে না।
+- Gap-dependent Pattern Continuous OTC Feed-এ বাস্তবে প্রযোজ্য কি না পরীক্ষা করবে।
+- Candle Sequence Recognition-এ Future Candle ব্যবহার করা যাবে না।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 6 — STRATEGY FRAMEWORK
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Strategy-গুলোকে আলাদা বিভাগে সাজাবে।
+
+A. Reversal Strategies
+
+- Support/Resistance Reversal
+- Supply/Demand Reversal
+- Engulfing Reversal
+- Pin Bar Reversal
+- Wick Rejection Reversal
+- Liquidity Sweep Reversal
+- Sweep and Reclaim
+- Trend Exhaustion Reversal
+- BOS/CHoCH Reversal
+- Divergence Reversal
+- Double Top/Bottom Reversal
+- Failed Breakout Reversal
+- Momentum Shift Reversal
+- Multi-Candle Reversal
+
+প্রতিটি Strategy-এর জন্য:
+
+- Strategy Objective
+- Applicable Market Regime
+- Required Data
+- Setup Conditions
+- Exact Pattern Rules
+- Confirmation Rules
+- Trend Context
+- S/R Context
+- T-5 Data Availability
+- Invalidation
+- Hard Filters
+- NO TRADE Conditions
+- Expiry Dependency
+- False Positive
+- Historical Testing
+
+Reversal-এর Early Signs ও Confirmed Reversal আলাদা করবে।
+
+B. Continuation Strategies
+
+- Trend Pullback Continuation
+- Breakout and Retest
+- EMA-Based Trend Continuation
+- Flag/Pennant Continuation
+- BOS Continuation
+- Momentum Continuation
+- Inside Bar Continuation
+- Structural Pullback
+- Support/Demand Continuation
+- Compression and Expansion
+- Multi-Candle Continuation
+
+প্রতিটি Strategy-এর জন্য:
+
+- Applicable Trend
+- Pullback Quality
+- Retracement Depth
+- Structure Alignment
+- Momentum Resumption
+- Breakout Quality
+- Retest Quality
+- Late-Entry Detection
+- Invalidation
+- Hard Filters
+- NO TRADE Conditions
+- Historical Backtest Requirements
+
+C. Trap-Based Strategies
+
+- Bull Trap Reversal
+- Bear Trap Reversal
+- False Breakout Reversal
+- False Breakdown Reversal
+- Liquidity Sweep Pattern
+- Failed Retest
+- Wick Rejection Trap
+- Trapped Buyer-like Behaviour
+- Trapped Seller-like Behaviour
+
+শুধু Trap শনাক্ত হওয়ার ভিত্তিতে বিপরীত Direction নিশ্চিত করবে না। প্রয়োজনীয় Reversal Confirmation না থাকলে NO TRADE রাখবে।
+
+D. Advanced Price Action Strategies
+
+- Multi-Candle Confirmation
+- Momentum Shift
+- Candle Sequence Recognition
+- Compression and Expansion
+- Range Breakout
+- Rejection and Retest
+- Failed Continuation
+- Range-to-Trend Transition
+- Trend-to-Range Transition
+
+কোন Strategy আগে পরীক্ষা করা যুক্তিসংগত, কোনটি Advanced Hypothesis এবং কোনটি দুর্বল—কারণসহ ব্যাখ্যা করবে।
+
+কোনো Strategy-কে নিজের Historical Evidence ছাড়া সবচেয়ে কার্যকর ঘোষণা করবে না।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 7 — CONFIRMATION & RELIABILITY FILTER SYSTEM
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+একটি Multi-Layer Reliability Filter Pipeline তৈরি করবে।
+
+নিচের Filter অন্তর্ভুক্ত করবে:
+
+1. Data Quality Filter
+2. Timing Validity Filter
+3. Feed Integrity Filter
+4. Market Regime Filter
+5. Trend Conflict Filter
+6. Market Structure Filter
+7. Candlestick Quality Filter
+8. Pattern Confirmation Filter
+9. Momentum Filter
+10. Buyer/Seller Pressure Filter
+11. Support/Resistance Filter
+12. Volatility Filter
+13. Trap Detection Filter
+14. Multi-Timeframe Filter
+15. Historical Reliability Filter
+16. OTC Behaviour Filter
+17. Abnormal Movement Filter
+18. Duplicate Indicator Filter
+19. Statistical Confidence Filter
+20. Late-Move/Overextension Filter
+
+প্রতিটি Filter-এর জন্য:
+
+- Purpose
+- Required Inputs
+- Exact Evaluation Rules
+- Output
+- Failure Condition
+- False Positive Reduction
+- Historical Validation
+
+নির্ধারণ করবে।
+
+কোনো Hard Failure-কে বেশি Weighted Score দিয়ে Override করা যাবে না।
+
+উদাহরণ:
+
+- Invalid Data → NO TRADE
+- Missed Deadline → NO TRADE
+- Future Data Detected → Reject Analysis
+- Extreme Abnormal Feed → NO TRADE
+- Insufficient Evidence → NO TRADE
+- Strong Unresolved Conflict → NO TRADE
+
+Filter-এর Threshold Configurable হবে।
+
+প্রমাণ ছাড়া কোনো Threshold-কে Universal Rule বলা যাবে না।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 8 — ANALYSIS CONFLICT RESOLUTION
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+একাধিক Analysis পরস্পরবিরোধী হলে একটি Deterministic Conflict Resolution Framework তৈরি করবে।
+
+বিবেচনা করবে:
+
+1. Higher-Timeframe Trend vs Lower-Timeframe Reversal
+2. Strong Trend vs RSI Overbought/Oversold
+3. Candlestick Pattern vs Market Structure
+4. Momentum vs Support/Resistance
+5. Breakout vs Trap Detection
+6. Buyer Power vs Seller Power
+7. Indicator vs Pure Price Action
+8. SMC Label vs Observable Price Behaviour
+9. Volatility Spike vs Pattern Reliability
+10. Incomplete Candle vs Confirmation Requirement
+11. Reversal vs Continuation
+12. Nearby Opposing Support/Resistance
+
+Conflict Resolution-এর জন্য:
+
+- Priority Rules
+- Hard Veto Conditions
+- Evidence Grouping
+- Duplicate Feature Removal
+- Independent Evidence Assessment
+- Conflict Severity Score
+- Abstention Rules
+
+তৈরি করবে।
+
+একই Price Information থেকে তৈরি EMA, MACD, RSI বা অন্য Indicator-কে Independent Evidence হিসেবে একাধিকবার গণনা করবে না।
+
+Weighted Score এবং Calibrated Probability-এর পার্থক্য স্পষ্ট করবে।
+
+Probability Calibration না থাকলে Probability = null থাকবে।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 9 — OTC-SPECIFIC INTELLIGENCE & ADAPTIVE LEARNING
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Bot-কে Static Rules-এর মধ্যে সীমাবদ্ধ রাখা যাবে না।
+
+একটি Evidence-Based Learning System প্রস্তাব করবে।
+
+9.1 Asset-Specific Learning
+
+প্রতিটি OTC Asset-এর জন্য আলাদা করে শিখবে:
+
+- Pattern Frequency
+- Pattern Quality
+- Sequence Behaviour
+- Volatility Distribution
+- Repeated Wick Behaviour
+- Support/Resistance Reaction
+- Reversal Behaviour
+- Continuation Behaviour
+- Abnormal Price Movement
+- Time-Based Behaviour
+
+9.2 Pattern Discovery
+
+Historical Data থেকে নতুন Pattern Combination খুঁজে বের করবে।
+
+উদাহরণ:
+
+- Two-Candle + Momentum Combination
+- Three-Candle + Support Zone
+- Wick Rejection + Structure Shift
+- Compression + Expansion
+- Sweep + Reclaim + Follow-Through
+- Trend Weakening + Divergence
+
+এগুলো উদাহরণমাত্র; কার্যকর Strategy হিসেবে ধরে নেওয়া যাবে না।
+
+9.3 Adaptive Learning Rules
+
+- নতুন Pattern স্বয়ংক্রিয়ভাবে Production Strategy হবে না।
+- নতুন Rule আলাদা Candidate হিসেবে সংরক্ষিত হবে।
+- Candidate Strategy Historical Validation অতিক্রম করবে।
+- Out-of-Sample Testing আবশ্যক।
+- Paper Trading আবশ্যক।
+- পুরোনো Strategy-এর সঙ্গে Comparative Testing হবে।
+- Ablation Study দ্বারা Incremental Value যাচাই হবে।
+- Performance Degradation হলে Rule Disable করা যাবে।
+- Model Version ও Dataset Version সংরক্ষণ করবে।
+
+9.4 Non-Stationarity & Drift
+
+OTC Feed-এর Behaviour পরিবর্তিত হলে তা শনাক্ত করার জন্য:
+
+- Feature Distribution Drift
+- Pattern Frequency Drift
+- Volatility Drift
+- Outcome Rate Drift
+- Asset-Specific Drift
+- Change-Point Detection
+
+ব্যবহার করবে।
+
+Historical Performance চিরস্থায়ী বলে বিবেচনা করা যাবে না।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 10 — HISTORICAL BACKTEST & STATISTICAL VERIFICATION
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+কোনো Pattern বা Strategy কার্যকর হিসেবে গ্রহণ করার আগে পূর্ণাঙ্গ Historical Testing করতে হবে।
+
+Testing Framework:
+
+1. Historical Candle Replay
+2. Timestamp-Aware Event Replay
+3. Pattern-by-Pattern Testing
+4. Pair-Specific Backtesting
+5. Trend-Based Testing
+6. Reversal-Based Testing
+7. Continuation-Based Testing
+8. Volatility-Based Testing
+9. Time-of-Day Testing
+10. Out-of-Sample Testing
+11. Walk-Forward Validation
+12. Untouched Final Holdout
+13. Paper Trading
+14. Shadow Mode
+15. Performance Degradation Monitoring
+
+10.1 Statistical Requirements
+
+প্রতিটি Strategy-এর জন্য সংরক্ষণ করবে:
+
+- Total Samples
+- Independent Sample Estimate
+- Success Count
+- Failure Count
+- Conditional Outcome Rate
+- Confidence Interval
+- False Positive Rate
+- False Negative Rate
+- Expected Value
+- Performance by Asset
+- Performance by Regime
+- Performance by Volatility
+- Feature Stability
+
+30-এর কম Sample হলে Verified Classification নিষিদ্ধ।
+
+তবে 30 Sample পার হলেই Verified হবে না।
+
+Confidence Interval, Sample Dependence, Statistical Power, Effect Size ও Multiple Testing বিবেচনা করতে হবে।
+
+Wilson Interval বা উপযুক্ত Statistical Method ব্যবহার করতে পারো।
+
+10.2 Overfitting Prevention
+
+- Chronological Train/Validation/Test Split
+- Walk-Forward Testing
+- Feature Selection Leakage Prevention
+- Hyperparameter Leakage Prevention
+- Purge/Embargo যেখানে প্রয়োজন
+- Multiple Testing Correction
+- Strategy Selection Bias Control
+- Untouched Holdout
+- Simple Baseline Comparison
+
+Random Train/Test Split ব্যবহার করে Time-Series Future Leakage তৈরি করা যাবে না।
+
+10.3 Strategy Classification
+
+প্রতিটি Strategy-কে নিচের শ্রেণিতে রাখবে:
+
+Unverified: পর্যাপ্ত প্রমাণ নেই।
+
+Research Candidate: Discovery সম্পন্ন, কিন্তু পূর্ণ Validation হয়নি।
+
+Low Reliability: পরীক্ষায় দুর্বল বা অস্থিতিশীল ফলাফল।
+
+Conditionally Verified: নির্দিষ্ট Asset, Regime ও Data Conditions-এ Out-of-Sample Evidence পাওয়া গেছে।
+
+Verified: পর্যাপ্ত, পুনরাবৃত্ত ও Out-of-Sample Evidence আছে; প্রমাণের Scope পরিষ্কারভাবে উল্লেখ করতে হবে।
+
+কোনো Strategy-কে সব Asset ও সব Market Condition-এ Universal Verified বলা যাবে না।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 11 — PAYOUT-AWARE EVALUATION
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Binary Outcome-ভিত্তিক Strategy-এর ক্ষেত্রে Payout বিবেচনা করবে।
+
+যদি:
+
+Winning Net Profit = r × Stake
+
+Losing Net Loss = Stake
+
+তাহলে Cost ও Tie বাদে Break-Even Win Probability:
+
+p = 1 / (1 + r)
+
+এই Formula-এর Assumption স্পষ্ট করবে।
+
+Actual Payout, Settlement Rules, Refund/Tie এবং Platform-specific Outcome Rules অজানা থাকলে তা Assumption হিসেবে দেখাবে।
+
+Win Rate একা Strategy Evaluation-এর জন্য যথেষ্ট নয়।
+
+বিবেচনা করবে:
+
+- Expected Value
+- Payout-Adjusted Performance
+- Confidence Interval
+- Signal Coverage
+- False Positive Rate
+- Losing Streak
+- Sample Dependence
+- Performance by Asset
+- Performance by Regime
+
+Martingale, Loss-Chasing বা Guaranteed Recovery প্রস্তাব করবে না।
+
+এই অংশে শুধু Analysis System-এর Statistical Evaluation ও Paper Testing বিবেচনা করবে। স্বয়ংক্রিয় Trade Execution বা Money Management System তৈরি করার প্রয়োজন নেই।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 12 — FINAL SIGNAL DECISION ENGINE
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Analysis Engine-এর শেষ ধাপে একটি Decision Framework থাকবে।
+
+সম্ভাব্য Output:
+
+- CALL
+- PUT
+- NO TRADE
+
+Pipeline:
+
+Data Validation
+→ Timing Validation
+→ Feature Calculation
+→ Market Regime Detection
+→ Trend & Structure Analysis
+→ Zone Analysis
+→ Pattern Recognition
+→ Strategy Eligibility
+→ Confirmation Filters
+→ Trap & Abnormal Movement Filters
+→ Multi-Timeframe Conflict Resolution
+→ Statistical Reliability
+→ Calibrated Probability (if available)
+→ Final Decision
+
+Decision Rules:
+
+- CALL বা PUT বাধ্যতামূলক নয়।
+- Evidence দুর্বল হলে NO TRADE।
+- Contradictory Evidence থাকলে NO TRADE।
+- Invalid Data থাকলে NO TRADE।
+- Timing Deadline মিস হলে NO TRADE।
+- Unverified Strategy একা Decision-এর ভিত্তি হতে পারবে না।
+- High Heuristic Score-কে Probability বলা যাবে না।
+- Calibrated Probability না থাকলে null ব্যবহার করতে হবে।
+- Hard Failure কোনো Weighted Score দিয়ে Override করা যাবে না।
+
+Signal Analysis ও Actual Trade Execution আলাদা থাকবে।
+
+Automatic Trade Execution এই প্রকল্পের Default Scope নয়।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 13 — COMPLETE MODULAR SOFTWARE ARCHITECTURE
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+একটি বাস্তবায়নযোগ্য Modular Architecture তৈরি করবে।
+
+প্রস্তাবিত Modules:
+
+Module 1 — Market Data & Feed Ingestion
+
+Module 2 — Timestamp Normalization
+
+Module 3 — Candle Builder & Partial Candle Snapshot
+
+Module 4 — Data Quality Guard
+
+Module 5 — Candlestick Anatomy Engine
+
+Module 6 — Feature Calculation Engine
+
+Module 7 — Market Regime Engine
+
+Module 8 — Trend & Market Structure Engine
+
+Module 9 — Support/Resistance Zone Engine
+
+Module 10 — Volatility & Momentum Engine
+
+Module 11 — Candlestick Pattern Recognition Engine
+
+Module 12 — Pattern Confirmation Engine
+
+Module 13 — Reversal Strategy Engine
+
+Module 14 — Continuation Strategy Engine
+
+Module 15 — Trap Detection Engine
+
+Module 16 — SMC & Liquidity Pattern Engine
+
+Module 17 — Buyer/Seller Pressure Proxy Engine
+
+Module 18 — Multi-Timeframe Analysis Engine
+
+Module 19 — OTC Behaviour Profiler
+
+Module 20 — Historical Statistics & Pattern Discovery Engine
+
+Module 21 — Reliability & Conflict Resolution Engine
+
+Module 22 — Statistical Calibration Engine
+
+Module 23 — Decision & NO TRADE Engine
+
+Module 24 — T-5 Scheduler
+
+Module 25 — Signal Publisher
+
+Module 26 — Audit Logger & Replay Engine
+
+Module 27 — Backtesting & Walk-Forward Engine
+
+Module 28 — Monitoring, Drift Detection & Kill Switch
+
+প্রতিটি Module-এর জন্য নির্ধারণ করবে:
+
+1. Purpose
+2. Required Input
+3. Output Schema
+4. Analysis Logic
+5. Dependencies
+6. Processing Requirements
+7. Historical Data Requirements
+8. Configuration
+9. Error Handling
+10. Failure Behaviour
+11. Unit Tests
+12. Integration Tests
+13. Performance Optimization
+14. Verification Method
+
+Architecture-এ Heavy LLM Call-কে Default Time-Critical Decision Path-এ রাখবে না।
+
+Deterministic Analysis Logic ও Optional AI Explanation/Reporting Layer আলাদা রাখবে।
+
+13.1 Existing Bot Migration
+
+আমার বিদ্যমান Bot থাকলে সেটি একবারে সম্পূর্ণ পরিবর্তন করার প্রস্তাব করবে না।
+
+ব্যবহার করবে:
+
+- Modular Integration
+- Feature Flags
+- Shadow Mode
+- Parallel Evaluation
+- Backward Compatibility
+- Versioned Rules
+- Staged Migration
+- Rollback Capability
+
+Existing Code না দেখে কোনো Module ইতিমধ্যে Implement করা আছে বলে ধরে নেবে না।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 14 — T-5 SECOND TIMING PSEUDOCODE
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+একটি বাস্তবায়নযোগ্য Language-Agnostic Pseudocode তৈরি করবে।
+
+এতে অবশ্যই থাকবে:
+
+- Target Candle Boundary
+- Decision Deadline
+- Data Cutoff
+- Timestamp Validation
+- Partial Candle Snapshot
+- Historical Feature Availability
+- Data Freshness
+- Analysis Deadline
+- Duplicate Suppression
+- Publication Timestamp
+- NO TRADE Fallback
+- Missed Deadline Handling
+
+Pseudocode-এ কখনো Decision Deadline-এর পরে পাওয়া Data ব্যবহার করা যাবে না।
+
+প্রতিটি Feature-এর Availability Timestamp থাকতে হবে।
+
+Target Candle শুরু হয়ে গেলে তার জন্য পুরোনো Signal পাঠানো নিষিদ্ধ।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 15 — MACHINE-READABLE SIGNAL JSON
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+একটি Simulated JSON Example দেবে।
+
+প্রয়োজনীয় Fields:
+
+{
+"signal_id": "SIMULATED-001",
+"strategy_version": "v1.0",
+"asset": "EUR/USD OTC",
+"timeframe": "1m",
+"target_candle_open": "2026-12-20T10:31:00+06:00",
+"decision_deadline": "2026-12-20T10:30:55+06:00",
+"data_cutoff_time": "2026-12-20T10:30:55+06:00",
+"generated_at": "2026-12-20T10:30:54+06:00",
+"published_at": "2026-12-20T10:30:55+06:00",
+"direction": "NO_TRADE",
+"expiry_definition": null,
+"market_regime": "RANGING",
+"score": null,
+"calibrated_probability": null,
+"calibration_status": "NOT_CALIBRATED",
+"data_quality_status": "VALID",
+"timing_status": "VALID",
+"reason_codes": [
+"MIXED_MOMENTUM",
+"INSUFFICIENT_CONFIRMATION"
+],
+"filter_results": {},
+"invalidation_conditions": [],
+"example_type": "SIMULATED_NOT_LIVE"
+}
+
+সব Timestamp ISO 8601 Timezone-সহ হবে।
+
+Unknown Value হলে null ব্যবহার করবে।
+
+"score" থাকলে সেটি Heuristic Score নাকি অন্য কোনো পরিমাপ, স্পষ্ট করতে হবে।
+
+Calibrated Probability না থাকলে অনুমান করে Percentage তৈরি করবে না।
+
+Signal প্রকাশের পর পুরোনো Signal গোপনে পরিবর্তন বা Delete করা যাবে না। Revision হলে সম্পূর্ণ Audit History রাখতে হবে।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 16 — TESTING & DEPLOYMENT
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Testing-এর জন্য নিচের ধাপগুলো নির্ধারণ করবে:
+
+1. Unit Testing
+2. Candle Formula Testing
+3. Pattern Detection Testing
+4. Candle Boundary Testing
+5. Timestamp Synchronization Testing
+6. No-Lookahead Testing
+7. Historical Replay
+8. Strategy Backtesting
+9. Out-of-Sample Testing
+10. Walk-Forward Validation
+11. Paper Trading
+12. Shadow Mode
+13. Latency Testing
+14. Feed Failure Testing
+15. Drift Monitoring
+16. Rollback Testing
+
+Deployment-এর আগে যাচাই করবে:
+
+- কোনো Future Data ব্যবহার হচ্ছে কি না।
+- Published Signal-এর Timestamp সঠিক কি না।
+- T-5 Deadline বজায় থাকছে কি না।
+- Partial Candle ভুলভাবে Classified হচ্ছে কি না।
+- Duplicate Signal প্রকাশিত হচ্ছে কি না।
+- Stale Feed শনাক্ত হচ্ছে কি না।
+- NO TRADE সঠিকভাবে কাজ করছে কি না।
+- Strategy Performance OOS-এ স্থিতিশীল কি না।
+- Data Drift হলে Monitoring Alert আসছে কি না।
+
+প্রথম Deployment হবে Paper Trading ও Shadow Mode-এ।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 17 — FEATURE PRIORITY CLASSIFICATION
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+সব Analysis Feature-কে নিচের Priority অনুযায়ী ভাগ করবে।
+
+P0 — Critical / Mandatory
+
+- Data Quality & Feed Integrity
+- Timestamp Synchronization
+- Candle Builder
+- Partial Candle Snapshot
+- No-Lookahead Protection
+- Basic Candlestick Anatomy
+- Basic Market Structure
+- Trend & Regime Detection
+- Core Volatility
+- Basic Support/Resistance
+- Timing Validation
+- Audit Logging
+- NO TRADE System
+
+P1 — Important
+
+- Reversal Engine
+- Continuation Engine
+- Candlestick Pattern Engine
+- Trap Detection
+- Multi-Timeframe Analysis
+- Momentum Analysis
+- OTC Behaviour Profiler
+- Historical Statistics
+- Backtesting
+- Conflict Resolution
+- Statistical Validation
+
+P2 — Optional / Advanced
+
+- SMC Advanced Features
+- Pattern Sequence Discovery
+- Clustering
+- Unsupervised Learning
+- Advanced Divergence
+- Asset-Specific Adaptive Learning
+- Time-of-Day Behaviour
+- Advanced ML Models
+- Calibrated Probability
+- Drift-Adaptive Model
+
+AVOID
+
+- Duplicate Indicators
+- Unvalidated Magic Numbers
+- Arbitrary Accuracy Claims
+- Repainting Features
+- Future-Data-Dependent Patterns
+- Overfit Pattern Combinations
+- Unverified Volume Analysis
+- Unsupported Institutional Order Flow Claims
+- Automatic Activation of Newly Discovered Patterns
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SECTION 18 — REQUIRED FINAL DELIVERABLES
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+তোমার Final Answer অবশ্যই নিচের ক্রম অনুসরণ করবে।
+
+1. Clarification Questions & Explicit Assumptions
+
+বর্তমান Bot-এর অবস্থা, Data Source, Framework ও Timing Requirements চিহ্নিত করবে।
+
+2. Executive Summary
+
+সম্পূর্ণ Analysis System-এর উদ্দেশ্য, Scope ও Limitations ব্যাখ্যা করবে।
+
+3. Complete Analysis Category Master List
+
+সব Analysis Category ও Priority-সহ একটি Master Table তৈরি করবে।
+
+4. Detailed Technical Analysis Blueprint
+
+প্রতিটি Category-এর:
+
+- Purpose
+- Required Data
+- Mathematical Feature
+- Detection Logic
+- Confirmation
+- Failure Mode
+- Dependencies
+- Implementation Method
+- Validation Method
+
+ব্যাখ্যা করবে।
+
+5. Candlestick Pattern Framework
+
+সব গুরুত্বপূর্ণ Bullish, Bearish, Neutral ও Continuation Pattern-এর Mathematical Rules ও Confirmation Matrix তৈরি করবে।
+
+6. Reversal Strategy Matrix
+
+প্রতিটি Reversal Strategy-এর Setup, Context, Confirmation, Invalidation ও NO TRADE Rules দেবে।
+
+7. Continuation Strategy Matrix
+
+প্রতিটি Continuation Strategy-এর Setup, Pullback Quality, Confirmation, Failure ও NO TRADE Rules দেবে।
+
+8. Trap Detection Framework
+
+সব গুরুত্বপূর্ণ Trap-এর Deterministic Identification ও Historical Verification দেবে।
+
+9. SMC & Price Action Framework
+
+প্রতিটি SMC Concept-এর ব্যবহারযোগ্যতা, Limitation ও OTC Validation Requirements দেবে।
+
+10. Advanced Confirmation & Filter System
+
+সব Reliability Filter-এর Input, Logic, Dependency ও Conflict Rules দেখাবে।
+
+11. OTC Behaviour & Adaptive Learning
+
+Pair-Specific Intelligence, Pattern Discovery ও Drift Detection System ব্যাখ্যা করবে।
+
+12. Duplicate & Weak Analysis Removal
+
+অপ্রয়োজনীয় Indicator, Repeated Analysis ও Low-Value Features চিহ্নিত করবে।
+
+13. Conflict Resolution & NO TRADE Framework
+
+সব গুরুত্বপূর্ণ Conflict-এর Priority ও Decision Rules তৈরি করবে।
+
+14. Complete Modular Architecture
+
+প্রতিটি Module-এর Input, Output, Function, Dependency, Error Behaviour ও Testing Requirements দেবে।
+
+15. T-5 Timing Architecture & Pseudocode
+
+সম্পূর্ণ Timing Workflow ও No-Lookahead Implementation দেবে।
+
+16. JSON Signal Schema
+
+একটি Simulated Machine-Readable Example দেবে।
+
+17. Backtesting & Statistical Verification
+
+সম্পূর্ণ Leakage-Free Historical Validation Plan দেবে।
+
+18. P0/P1/P2 Implementation Roadmap
+
+কোন Module আগে Implement করতে হবে, কেন করতে হবে এবং প্রতিটি ধাপ কীভাবে পরীক্ষা করতে হবে তা নির্ধারণ করবে।
+
+19. MVP Design
+
+প্রথমে একটি ছোট কিন্তু কার্যকর Analysis MVP নির্ধারণ করবে।
+
+MVP-এর মধ্যে থাকবে:
+
+- Validated OHLC Data
+- Candle Anatomy
+- Trend & Structure
+- Basic Support/Resistance
+- Volatility
+- Limited Candlestick Patterns
+- Reversal & Continuation Classification
+- Core Filters
+- NO TRADE
+- Historical Logging
+- T-5 Timing Validation
+
+এরপর Validation-এর ফলাফল অনুযায়ী Advanced Features যুক্ত করবে।
+
+20. Deployment Acceptance Checklist
+
+Production-এর আগে কোন কোন Technical, Statistical ও Timing Criteria পূরণ করতে হবে তার Checklist দেবে।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+STRICT INSTRUCTIONS
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+1. কোনো 100% Accuracy, Guaranteed Profit বা নিশ্চিত Prediction দাবি করবে না।
+
+2. Unverified Strategy-কে Verified হিসেবে উপস্থাপন করবে না।
+
+3. OTC Market-এর অজানা Behaviour সম্পর্কে অনুমানকে প্রতিষ্ঠিত সত্য হিসেবে দেখাবে না।
+
+4. একই তথ্য বিভিন্ন Indicator বা Module-এর মাধ্যমে বারবার গণনা করবে না।
+
+5. প্রচলিত Forex Strategy অন্ধভাবে Quotex OTC-তে প্রয়োগ করবে না।
+
+6. প্রতিটি গুরুত্বপূর্ণ Strategy-এর জন্য Historical OTC Data দিয়ে Validation প্রয়োজন।
+
+7. Future Data Leakage, Look-Ahead Bias ও Repainting সম্পূর্ণ নিষিদ্ধ।
+
+8. T-5 Timing Requirement সর্বোচ্চ Priority পাবে।
+
+9. Threshold ও Weight-এর Empirical Evidence না থাকলে Initial Tunable Parameter হিসেবে চিহ্নিত করবে।
+
+10. শুধু Pattern Name বা Indicator Agreement-এর ভিত্তিতে Decision তৈরি করবে না।
+
+11. Pattern Discovery ও Strategy Verification আলাদা রাখতে হবে।
+
+12. Statistical Sample যথেষ্ট না হলে Unverified Classification ব্যবহার করবে।
+
+13. একই Candle Data থেকে তৈরি Correlated Features-কে Independent Evidence হিসেবে গণ্য করবে না।
+
+14. Strong Evidence না থাকলে NO TRADE গ্রহণযোগ্য এবং স্বাভাবিক সিদ্ধান্ত হবে।
+
+15. Existing Bot-এর Source Code না দেখে Code Update বা Review সম্পন্ন হয়েছে বলে দাবি করবে না।
+
+16. Heavy LLM Processing-কে Time-Critical Decision Pipeline-এর বাধ্যতামূলক অংশ করবে না।
+
+17. প্রতিটি Module-কে বাস্তবে Implement ও Test করা সম্ভব এমনভাবে Design করবে।
+
+18. Signal Analysis ও Actual Trade Execution আলাদা রাখবে।
+
+19. কোনো Data না থাকলে সেটি Missing হিসেবে উল্লেখ করবে; কাল্পনিক Data তৈরি করবে না।
+
+20. Technical Recommendation-এর সঙ্গে Reason, Trade-off ও Validation Method প্রদান করবে।
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+FINAL OBJECTIVE
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+আমার জন্য এমন একটি Professional Quotex OTC AI Market Analysis Architecture তৈরি করো, যা শুধু প্রচলিত Trading Pattern অনুসরণ করে না; বরং প্রতিটি OTC Asset-এর Historical Behaviour বিশ্লেষণ করে Pattern শনাক্ত, Compare, Discover, Validate এবং প্রয়োজনে Reject করতে পারে।
+
+সিস্টেমটি হবে:
+
+- Advanced
+- Modular
+- Context-Aware
+- Data-Driven
+- Evidence-Based
+- Statistically Validated
+- No-Lookahead
+- OTC-Specific
+- Adaptive but Controlled
+- Developer-Friendly
+- Production-Oriented
+
+সবচেয়ে গুরুত্বপূর্ণ বিষয়:
+
+প্রথমে Data সঠিক হতে হবে, তারপর Analysis সঠিক হতে হবে, তারপর Strategy যাচাই করতে হবে।
+
+শুধু অনেক Analysis Module যুক্ত করলেই Bot উন্নত হবে না। কোন Feature বাস্তবে Incremental Value যোগ করছে, কোনটি Duplicate এবং কোনটি Historical Testing-এ ব্যর্থ হচ্ছে—তা নির্ধারণ করতে হবে।
+
+আমার লক্ষ্য বেশি Signal তৈরি করা নয়; বরং একটি বাস্তবসম্মত, পরীক্ষাযোগ্য এবং নির্ভরযোগ্য Analysis Engine তৈরি করা।
+
+এখন উপরের সমস্ত নির্দেশনা অনুসরণ করে সম্পূর্ণ Professional Blueprint তৈরি করো।

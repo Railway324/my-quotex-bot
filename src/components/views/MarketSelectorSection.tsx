@@ -1,6 +1,11 @@
 import React, { useMemo } from 'react';
 import { Check, Search } from 'lucide-react';
-import { MIN_PAYOUT_THRESHOLD, summarizeMarketStats } from '../../engine/otcAnalysisScheduler';
+import {
+  AUTO_RESELECT_MARKET_COUNT,
+  MIN_PAYOUT_THRESHOLD,
+  pickTopEligibleMarkets,
+  summarizeMarketStats,
+} from '../../engine/otcAnalysisScheduler';
 import { ColorSpinner } from './ColorSpinner';
 import type { SharedViewContext } from './types';
 
@@ -104,10 +109,11 @@ export function MarketSelectorSection({
           <button
             type="button"
             onClick={() => {
-              const open = visibleMarkets
-                .filter((m) => m.isOpen && isEligiblePayout(m.payout1m))
-                .slice(0, 8)
-                .map((m) => m.symbol);
+              const open = pickTopEligibleMarkets(
+                visibleMarkets,
+                AUTO_RESELECT_MARKET_COUNT,
+                MIN_PAYOUT_THRESHOLD
+              );
               if (open.length > 0) onSetSelectedSymbols(open);
             }}
             className="rounded-lg border border-slate-800 bg-[#050912] hover:border-slate-600 px-2.5 py-1.5 font-medium text-slate-300 cursor-pointer whitespace-nowrap"

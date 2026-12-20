@@ -19,6 +19,7 @@ import {
 } from '../../engine/pyquotex';
 import {
   formatCountdown,
+  formatElapsedTimer,
   formatSymbolPrice,
 } from '../../engine/otcAnalysisScheduler';
 import { ProfessionalOtcChart } from '../ProfessionalOtcChart';
@@ -55,6 +56,7 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
     scanNote,
     funnelStatus,
     aiKnowledge,
+    clockWindow,
     blockSignalCount,
     blockLabel,
     remainingMs,
@@ -155,16 +157,28 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
           </div>
         </div>
 
-        <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-950/35 px-3 py-1 text-xs font-bold shrink-0">
-          <span
-            aria-hidden="true"
-            className={`w-2 h-2 rounded-full ${
-              status?.connected ? 'bg-[#16C784]' : 'bg-amber-400'
-            }`}
-          />
-          <span className={status?.connected ? 'text-[#16C784]' : 'text-amber-300'}>
-            {status?.connected ? copy.liveBadge : copy.offlineBadge}
-          </span>
+        <div className="flex items-center gap-2 shrink-0">
+          <div
+            data-testid="dhaka-live-clock"
+            className="inline-flex items-center gap-1.5 rounded-full border border-slate-700/80 bg-[#0B1220] px-2.5 sm:px-3 py-1 font-mono text-[11px] sm:text-xs font-bold text-slate-100 tabular-nums"
+            title="Dhaka, Bangladesh (UTC+6)"
+          >
+            <Clock className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" />
+            <span>{formatUtc6(Math.floor(nowMs / 1000)).slice(11, 19)}</span>
+            <span className="text-[10px] text-[#22D3EE] hidden sm:inline">UTC+6</span>
+          </div>
+
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-950/35 px-2.5 sm:px-3 py-1 text-xs font-bold shrink-0">
+            <span
+              aria-hidden="true"
+              className={`w-2 h-2 rounded-full ${
+                status?.connected ? 'bg-[#16C784]' : 'bg-amber-400'
+              }`}
+            />
+            <span className={status?.connected ? 'text-[#16C784]' : 'text-amber-300'}>
+              {status?.connected ? copy.liveBadge : copy.offlineBadge}
+            </span>
+          </div>
         </div>
       </header>
 
@@ -610,17 +624,17 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
             <span className="text-[#F5B82E] font-bold tabular-nums whitespace-nowrap shrink-0">
               {aiRunning
                 ? isAnalysisPaused
-                  ? copy.analysisPausedBadge
+                  ? `${copy.analysisPausedBadge} · 00:00`
                   : signalMode === '1m'
-                  ? `1m · ${blockSignalCount} sent`
+                  ? `1m · ${formatElapsedTimer(clockWindow?.elapsedMs ?? 0)} · ${blockSignalCount} sent`
                   : signalMode === 'auto_ai'
-                  ? `Auto AI · ${blockSignalCount} sent`
-                  : `${blockLabel} · ${formatCountdown(remainingMs)}`
+                  ? `Auto AI · ${formatElapsedTimer(clockWindow?.elapsedMs ?? 0)} · ${blockSignalCount} sent`
+                  : `${formatElapsedTimer(clockWindow?.elapsedMs ?? 0)} / ${formatCountdown(remainingMs)} · ${blockLabel}`
                 : signalMode === '1m'
-                ? '1m · Ready'
+                ? '1m · 00:00'
                 : signalMode === 'auto_ai'
-                ? 'Auto AI · Ready'
-                : '10:00 · Ready'}
+                ? 'Auto AI · 00:00'
+                : '00:00 / 10:00'}
             </span>
           </div>
           <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
