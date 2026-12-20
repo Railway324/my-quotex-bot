@@ -4,6 +4,7 @@ import { createServer } from 'http';
 import path from 'path';
 import type { Timeframe } from './src/engine/types.ts';
 import { registerPyQuotexBridge } from './src/server/pyquotexBridge.ts';
+import { registerAiKnowledgeRoutes } from './src/server/aiKnowledgeRoutes.ts';
 import { SniperService } from './src/server/sniperService.ts';
 
 const PORT = 3000;
@@ -12,10 +13,11 @@ const ALLOWED_TFS = new Set<Timeframe>(['1m', '5m', '15m', '30m', '1h', '4h']);
 async function startServer() {
   const app = express();
   const httpServer = createServer(app);
-  app.use(express.json());
+  app.use(express.json({ limit: '1mb' }));
 
   const sniper = new SniperService();
   registerPyQuotexBridge(app, httpServer);
+  registerAiKnowledgeRoutes(app);
 
   app.get('/api/state', (_req, res) => {
     res.json(sniper.getSnapshot());

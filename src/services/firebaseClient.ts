@@ -1,5 +1,10 @@
 import { getApps, initializeApp, type FirebaseApp } from 'firebase/app';
-import type { PersistentAiKnowledgeState } from '../engine/aiKnowledgeEngine';
+import {
+  mergeAiKnowledgeStates,
+  normalizeAiKnowledgeState,
+  type AiKnowledgeSyncStatus,
+  type PersistentAiKnowledgeState,
+} from '../engine/aiKnowledgeEngine';
 import { getAnalytics, isSupported as isAnalyticsSupported } from 'firebase/analytics';
 import {
   browserLocalPersistence,
@@ -98,6 +103,7 @@ export interface SavedOtcSignal {
   finalOutcome: SignalOutcome;
   netPnl: number;
   mtgEnabled: boolean;
+  resultUnverified?: boolean;
   createdAtMs: number;
   settledAtMs: number | null;
 }
@@ -395,51 +401,217 @@ export function readLocalAiKnowledge(uid: string): PersistentAiKnowledgeState | 
     const raw = localStorage.getItem(localKnowledgeKey(uid));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === 'object' ? (parsed as PersistentAiKnowledgeState) : null;
+    return parsed && typeof parsed === 'object' ? normalizeAiKnowledgeState(parsed) : null;
   } catch {
     return null;
   }
 }
 
-export function writeLocalAiKnowledge(uid: string, state: PersistentAiKnowledgeState): void {
+export function writeLocalAiKnowledge(uid: string, state: PersistentAiKnowledgeState): boolean {
   try {
-    localStorage.setItem(localKnowledgeKey(uid), JSON.stringify(state));
+    const normalized = normalizeAiKnowledgeState(state);
+    localStorage.setItem(localKnowledgeKey(uid), JSON.stringify(normalized));
+    return true;
   } catch {
-    // Ignore storage errors
+    return false;
   }
+}
+
+async function fetchServerAiKnowledge(uid: string): Promise<PersistentAiKnowledgeState | null> {
+  try {
+    const res = await fetch(`/api/ai-knowledge/${encodeURIComponent(uid)}`, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { ok?: boolean; found?: boolean; state?: unknown };
+    if (!json.ok || !json.found || !json.state) return null;
+    return normalizeAiKnowledgeState(json.state);
+  } catch {
+    return null;
+  }
+}
+
+async function pushServerAiKnowledge(
+  uid: string,
+  state: PersistentAiKnowledgeState
+): Promise<{ ok: boolean; state: PersistentAiKnowledgeState }> {
+  try {
+    const res = await fetch(`/api/ai-knowledge/${encodeURIComponent(uid)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state }),
+    });
+    if (!res.ok) return { ok: false, state };
+    const json = (await res.json()) as { ok?: boolean; state?: unknown };
+    if (json.ok && json.state) {
+      return { ok: true, state: normalizeAiKnowledgeState(json.state) };
+    }
+    return { ok: false, state };
+  } catch {
+    return { ok: false, state };
+  }
+}
+
+function buildSyncSourceLabel(localOk: boolean, serverOk: boolean, cloudOk: boolean): string {
+  const parts: string[] = [];
+  if (cloudOk) parts.push('Cloud');
+  if (serverOk) parts.push('Server');
+  if (localOk) parts.push('Local');
+  return parts.length > 0 ? parts.join(' + ') : 'Memory only';
 }
 
 export async function saveAiKnowledgeToCloud(
   uid: string,
   state: PersistentAiKnowledgeState
-): Promise<void> {
-  writeLocalAiKnowledge(uid, state);
-  try {
-    await setDoc(
+): Promise<AiKnowledgeSyncStatus & { state: PersistentAiKnowledgeState }> {
+  const existingLocal = readLocalAiKnowledge(uid);
+  const merged = existingLocal ? mergeAiKnowledgeStates(existingLocal, state) : normalizeAiKnowledgeState(state);
+  const localOk = writeLocalAiKnowledge(uid, merged);
+
+  let finalState = merged;
+  let serverOk = false;
+  let cloudOk = false;
+  let error: string | null = null;
+
+  const [serverRes, cloudRes] = await Promise.all([
+    pushServerAiKnowledge(uid, merged),
+    setDoc(
       doc(db, 'users', uid, 'aiKnowledge', 'master'),
-      stripUndefined(state as unknown as Record<string, unknown>),
+      stripUndefined(merged as unknown as Record<string, unknown>),
       { merge: true }
-    );
-  } catch {
-    // Kept safely in localStorage until cloud sync succeeds
+    )
+      .then(() => ({ ok: true as const, error: null }))
+      .catch((err: unknown) => ({
+        ok: false as const,
+        error: err instanceof Error ? err.message : 'Cloud sync unavailable',
+      })),
+  ]);
+
+  serverOk = serverRes.ok;
+  if (serverRes.ok && serverRes.state.updatedAtMs >= finalState.updatedAtMs) {
+    finalState = mergeAiKnowledgeStates(finalState, serverRes.state);
+    writeLocalAiKnowledge(uid, finalState);
   }
+
+  cloudOk = cloudRes.ok;
+  if (!cloudRes.ok && cloudRes.error) {
+    error = cloudRes.error;
+  }
+
+  return {
+    localOk,
+    serverOk,
+    cloudOk,
+    lastSyncedAtMs: cloudOk || serverOk || localOk ? Date.now() : null,
+    sourceLabel: buildSyncSourceLabel(localOk, serverOk, cloudOk),
+    error,
+    state: finalState,
+  };
 }
 
 export async function loadAiKnowledgeFromCloud(
   uid: string
 ): Promise<PersistentAiKnowledgeState | null> {
-  try {
-    const snap = await getDoc(doc(db, 'users', uid, 'aiKnowledge', 'master'));
-    if (!snap.exists()) return readLocalAiKnowledge(uid);
-    const cloud = snap.data() as PersistentAiKnowledgeState;
-    const local = readLocalAiKnowledge(uid);
-    if (local && local.totalVerified > (cloud.totalVerified ?? 0)) {
-      return local;
-    }
-    writeLocalAiKnowledge(uid, cloud);
-    return cloud;
-  } catch {
-    return readLocalAiKnowledge(uid);
+  const local = readLocalAiKnowledge(uid);
+  const [cloud, server] = await Promise.all([
+    getDoc(doc(db, 'users', uid, 'aiKnowledge', 'master'))
+      .then((snap) => (snap.exists() ? normalizeAiKnowledgeState(snap.data()) : null))
+      .catch(() => null),
+    fetchServerAiKnowledge(uid),
+  ]);
+
+  if (!local && !cloud && !server) return null;
+
+  let merged: PersistentAiKnowledgeState | null = null;
+  for (const candidate of [local, server, cloud]) {
+    if (!candidate) continue;
+    merged = merged ? mergeAiKnowledgeStates(merged, candidate) : candidate;
   }
+  if (!merged) return null;
+
+  writeLocalAiKnowledge(uid, merged);
+
+  // Repair whichever persistence layer was behind or missing
+  const needsServerPush = !server || merged.totalVerified > server.totalVerified || merged.updatedAtMs > server.updatedAtMs;
+  const needsCloudPush = !cloud || merged.totalVerified > cloud.totalVerified || merged.updatedAtMs > cloud.updatedAtMs;
+
+  if (needsServerPush) {
+    void pushServerAiKnowledge(uid, merged);
+  }
+  if (needsCloudPush) {
+    void setDoc(
+      doc(db, 'users', uid, 'aiKnowledge', 'master'),
+      stripUndefined(merged as unknown as Record<string, unknown>),
+      { merge: true }
+    ).catch(() => {
+      // Safe on local + server backup until cloud is reachable
+    });
+  }
+
+  return merged;
 }
+
+export async function loadAiKnowledgeWithStatus(
+  uid: string
+): Promise<{ state: PersistentAiKnowledgeState | null; status: AiKnowledgeSyncStatus }> {
+  const local = readLocalAiKnowledge(uid);
+  let cloudOk = false;
+  let serverOk = false;
+  let cloudError: string | null = null;
+
+  const [cloud, server] = await Promise.all([
+    getDoc(doc(db, 'users', uid, 'aiKnowledge', 'master'))
+      .then((snap) => {
+        cloudOk = true;
+        return snap.exists() ? normalizeAiKnowledgeState(snap.data()) : null;
+      })
+      .catch((err: unknown) => {
+        cloudError = err instanceof Error ? err.message : 'Cloud unavailable';
+        return null;
+      }),
+    fetchServerAiKnowledge(uid).then((res) => {
+      serverOk = res !== null;
+      return res;
+    }),
+  ]);
+
+  let merged: PersistentAiKnowledgeState | null = null;
+  for (const candidate of [local, server, cloud]) {
+    if (!candidate) continue;
+    merged = merged ? mergeAiKnowledgeStates(merged, candidate) : candidate;
+  }
+
+  const localOk = merged ? writeLocalAiKnowledge(uid, merged) : Boolean(local);
+  if (merged) {
+    if (!server || merged.totalVerified > server.totalVerified || merged.updatedAtMs > server.updatedAtMs) {
+      const pushed = await pushServerAiKnowledge(uid, merged);
+      serverOk = pushed.ok || serverOk;
+    }
+    if (!cloud || merged.totalVerified > cloud.totalVerified || merged.updatedAtMs > cloud.updatedAtMs) {
+      await setDoc(
+        doc(db, 'users', uid, 'aiKnowledge', 'master'),
+        stripUndefined(merged as unknown as Record<string, unknown>),
+        { merge: true }
+      )
+        .then(() => {
+          cloudOk = true;
+          cloudError = null;
+        })
+        .catch(() => {
+          // Local + server retain merged copy safely
+        });
+    }
+  }
+
+  return {
+    state: merged,
+    status: {
+      localOk,
+      serverOk,
+      cloudOk,
+      lastSyncedAtMs: Date.now(),
+      sourceLabel: buildSyncSourceLabel(localOk, serverOk, cloudOk),
+      error: cloudOk ? null : cloudError,
+    },
+  };
+}
+
 

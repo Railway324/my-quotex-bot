@@ -268,7 +268,7 @@ export function ProfileView({ ctx }: { ctx: SharedViewContext }) {
               <div>• Markets dropping below 77% payout or closing are automatically deselected.</div>
               <div>• 4-candle pattern + strict Hammer/Doji filter + Trendline + S/R + Trap avoidance checked 5s before close.</div>
               <div>
-                • AI Knowledge tracked {aiKnowledge.totalVerified} trades ({aiKnowledge.wins} wins / {aiKnowledge.losses} losses) and applies {aiKnowledge.learnedRules.length} active loss-prevention rules.
+                • AI Knowledge protected across Cloud, Server backup &amp; Local storage: {aiKnowledge.totalVerified} trades ({aiKnowledge.wins}W / {aiKnowledge.losses}L · {aiKnowledge.directWins} direct wins) and {aiKnowledge.learnedRules.length} active rules.
               </div>
             </div>
           )}

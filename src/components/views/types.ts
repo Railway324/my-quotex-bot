@@ -17,7 +17,10 @@ import type {
   TenMinFunnelStatus,
   WallClockTenMinWindow,
 } from '../../engine/otcAnalysisScheduler';
-import type { PersistentAiKnowledgeState } from '../../engine/aiKnowledgeEngine';
+import type {
+  AiKnowledgeSyncStatus,
+  PersistentAiKnowledgeState,
+} from '../../engine/aiKnowledgeEngine';
 import type { AppCopy } from '../../i18n/translations';
 
 export type AppTab = 'dashboard' | 'signals' | 'history' | 'profile';
@@ -71,6 +74,9 @@ export interface SharedViewContext {
   clockWindow: WallClockTenMinWindow | null;
   funnelStatus: TenMinFunnelStatus | null;
   aiKnowledge: PersistentAiKnowledgeState;
+  aiKnowledgeSync: AiKnowledgeSyncStatus | null;
+  onSyncAiKnowledge: () => Promise<void>;
+  onImportAiKnowledge: (imported: PersistentAiKnowledgeState) => Promise<void>;
   blockSignalCount: number;
   blockLabel: string;
   remainingMs: number;

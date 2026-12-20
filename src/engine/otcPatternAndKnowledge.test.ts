@@ -5,7 +5,13 @@ import { classifyStrictCandle, evaluateEnhancedOtcConfluence } from './otcCandle
 import {
   createInitialAiKnowledgeState,
   evaluateAiKnowledgePlan,
+  getAiKnowledgeInsights,
   learnFromSettledSignal,
+  mergeAiKnowledgeStates,
+  normalizeAiKnowledgeState,
+  parseKnowledgeBackup,
+  reconcileKnowledgeWithSignals,
+  serializeKnowledgeBackup,
 } from './aiKnowledgeEngine.ts';
 import type { MarketStructureAnalysis } from './pyquotexStructure.ts';
 import type { Candle, Timeframe, TrendState } from './types.ts';
@@ -193,3 +199,114 @@ test('Chart Dhaka UTC+6 formatter shifts UTC timestamps by +6 hours accurately',
   assert.equal(tick, '12:05');
   assert.ok(label.includes('12:05:00') && label.includes('UTC+6'));
 });
+
+test('AI Knowledge v2 deduplicates WIN/LOSS/DRAW strictly, tracks Direct vs MTG & streaks, and migrates v1 safely', () => {
+  const mkSig = (
+    id: string,
+    symbol: string,
+    finalOutcome: SavedOtcSignal['finalOutcome'],
+    setupType: string,
+    netPnl: number,
+    ts: number
+  ): SavedOtcSignal => ({
+    id,
+    symbol,
+    marketName: symbol,
+    marketType: 'OTC',
+    direction: 'CALL',
+    entryTimeSec: Math.floor(ts / 1000),
+    mtgTimeSec: Math.floor(ts / 1000) + 60,
+    expiryTimeSec: Math.floor(ts / 1000) + 60,
+    entryPrice: 1.08,
+    exitPrice: 1.081,
+    mtgExitPrice: null,
+    confidence: 82,
+    accuracyScore: 84,
+    payout: 85,
+    mode: 'AUTO_AI',
+    trendLabel: 'BULLISH',
+    reason: 'Aligned',
+    confirmations: [],
+    setupType,
+    snrZone: 'AT_SUPPORT',
+    trendContext: 'BULLISH',
+    volatilityRegime: 'HEALTHY',
+    directOutcome: finalOutcome === 'DIRECT_WIN' ? 'WIN' : finalOutcome === 'DRAW' ? 'DRAW' : 'LOSS',
+    mtgOutcome: finalOutcome === 'MTG_WIN' ? 'WIN' : finalOutcome === 'LOSS' ? 'LOSS' : 'NOT_NEEDED',
+    finalOutcome,
+    netPnl,
+    mtgEnabled: true,
+    createdAtMs: ts - 60_000,
+    settledAtMs: ts,
+  });
+
+  let s = createInitialAiKnowledgeState();
+  const win1 = mkSig('w-1', 'AUDCAD_otc', 'DIRECT_WIN', 'BREAKOUT_RETEST', 1.7, 1_700_000_120_000);
+  const win2 = mkSig('w-2', 'AUDCAD_otc', 'MTG_WIN', 'BREAKOUT_RETEST', 1.1, 1_700_000_240_000);
+  const draw1 = mkSig('d-1', 'AUDCAD_otc', 'DRAW', 'BREAKOUT_RETEST', 0, 1_700_000_360_000);
+  s = learnFromSettledSignal(s, win1);
+  // Duplicate call on the SAME win MUST NOT double-count!
+  s = learnFromSettledSignal(s, win1);
+  s = learnFromSettledSignal(s, win2);
+  s = learnFromSettledSignal(s, draw1);
+  s = learnFromSettledSignal(s, draw1);
+
+  assert.equal(s.totalVerified, 2);
+  assert.equal(s.wins, 2);
+  assert.equal(s.directWins, 1);
+  assert.equal(s.mtgWins, 1);
+  assert.equal(s.draws, 1);
+  assert.equal(s.directWinRate, 50);
+  assert.equal(s.winRate, 100);
+  assert.equal(s.currentStreak, 2);
+  assert.equal(s.maxWinStreak, 2);
+  assert.equal(s.processedSignalIds.length, 3);
+
+  // Merge two divergent devices without losing either pair's profile
+  let deviceB = createInitialAiKnowledgeState();
+  const lossB = mkSig('l-b', 'AXSUSD_otc', 'LOSS', 'RANGE_FADE', -2.0, 1_700_000_480_000);
+  deviceB = learnFromSettledSignal(deviceB, lossB);
+  const merged = mergeAiKnowledgeStates(s, deviceB);
+  assert.ok(merged.symbolProfiles['AUDCAD_otc']);
+  assert.ok(merged.symbolProfiles['AXSUSD_otc']);
+  assert.ok(merged.processedSignalIds.includes('w-1'));
+  assert.ok(merged.processedSignalIds.includes('l-b'));
+
+  // Reconcile catches up missed settled signal without double-counting existing ones
+  const missed = mkSig('w-missed', 'GBPNZD_otc', 'DIRECT_WIN', 'EMA_PULLBACK', 1.7, 1_700_000_600_000);
+  const rec = reconcileKnowledgeWithSignals(merged, [win1, win2, lossB, missed]);
+  assert.equal(rec.addedCount, 1);
+  assert.ok(rec.nextState.symbolProfiles['GBPNZD_otc']);
+
+  // Backup round-trip & corrupt rejection
+  const raw = serializeKnowledgeBackup(rec.nextState);
+  const restored = parseKnowledgeBackup(raw);
+  assert.ok(restored);
+  assert.equal(restored!.version, 2);
+  assert.equal(parseKnowledgeBackup('{invalid-json'), null);
+  assert.equal(parseKnowledgeBackup('{"hello":"world"}'), null);
+
+  // Legacy v1 migration retains existing counters & profiles
+  const migrated = normalizeAiKnowledgeState({
+    version: 1,
+    updatedAtMs: 1_700_000_000_000,
+    totalVerified: 5,
+    wins: 4,
+    losses: 1,
+    winRate: 80,
+    setupStats: { PULLBACK: { wins: 4, losses: 1, draws: 0, winRate: 80, lastUpdatedAtMs: 1_700_000_000_000 } },
+    zoneTrendStats: {},
+    symbolProfiles: {},
+    recentLossLessons: [],
+    learnedRules: ['Keep rule'],
+    latestPlanNote: 'Legacy note',
+  });
+  assert.equal(migrated.version, 2);
+  assert.equal(migrated.wins, 4);
+  assert.equal(migrated.setupStats['PULLBACK'].wins, 4);
+
+  const insights = getAiKnowledgeInsights(rec.nextState);
+  assert.ok(insights.topSetups.length >= 1);
+  assert.ok(insights.confidenceCalibration.length >= 1);
+});
+

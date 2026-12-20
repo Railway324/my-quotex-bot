@@ -469,6 +469,46 @@ export function hasSignalSettledStateChanged(prev: SavedOtcSignal, next: SavedOt
   );
 }
 
+export const UNVERIFIABLE_SETTLE_GRACE_SEC = 25;
+
+export function getExpectedCloseSec(
+  signal: Pick<SavedOtcSignal, 'directOutcome' | 'mtgEnabled' | 'mtgOutcome' | 'mtgTimeSec' | 'expiryTimeSec'>
+): number {
+  const waitingForMtg =
+    signal.directOutcome === 'LOSS' && signal.mtgEnabled && signal.mtgOutcome === 'PENDING';
+  return waitingForMtg ? signal.mtgTimeSec + 60 : signal.expiryTimeSec;
+}
+
+export function hasPendingResultTimedOut(
+  signal: Pick<SavedOtcSignal, 'finalOutcome' | 'directOutcome' | 'mtgEnabled' | 'mtgOutcome' | 'mtgTimeSec' | 'expiryTimeSec'>,
+  nowSec: number,
+  graceSec: number = UNVERIFIABLE_SETTLE_GRACE_SEC
+): boolean {
+  if (signal.finalOutcome !== 'PENDING') return false;
+  return nowSec >= getExpectedCloseSec(signal) + graceSec;
+}
+
+export function resolveUnverifiablePendingSignal(
+  signal: SavedOtcSignal,
+  nowSec: number
+): SavedOtcSignal {
+  if (signal.finalOutcome !== 'PENDING') return signal;
+  const note = 'Result unverifiable — pause released';
+  const reason = signal.reason?.includes(note)
+    ? signal.reason
+    : `${signal.reason ? `${signal.reason} • ` : ''}${note}`;
+  return {
+    ...signal,
+    directOutcome: signal.directOutcome === 'LOSS' ? 'LOSS' : 'DRAW',
+    mtgOutcome: signal.mtgOutcome === 'WIN' || signal.mtgOutcome === 'LOSS' ? signal.mtgOutcome : 'NOT_NEEDED',
+    finalOutcome: 'DRAW',
+    netPnl: 0,
+    reason,
+    resultUnverified: true,
+    settledAtMs: nowSec * 1000,
+  };
+}
+
 /**
  * Rapid 1-second post-close settlement so the next AI analysis starts without delay.
  */
@@ -817,11 +857,24 @@ export interface WallClockSchedulerDecision {
 }
 
 export function isSignalCyclePaused(
-  signals: ReadonlyArray<Pick<SavedOtcSignal, 'finalOutcome'>>,
+  signals: ReadonlyArray<
+    Pick<SavedOtcSignal, 'finalOutcome'> &
+      Partial<Pick<SavedOtcSignal, 'directOutcome' | 'mtgEnabled' | 'mtgOutcome' | 'mtgTimeSec' | 'expiryTimeSec'>>
+  >,
   nowMs: number,
-  resultHoldUntilMs: number | null | undefined
+  resultHoldUntilMs: number | null | undefined,
+  unverifiableGraceSec: number = UNVERIFIABLE_SETTLE_GRACE_SEC + 5
 ): boolean {
-  if (signals.some((s) => s.finalOutcome === 'PENDING')) {
+  const nowSec = Math.floor(nowMs / 1000);
+  const hasBlockingPending = signals.some((s) => {
+    if (s.finalOutcome !== 'PENDING') return false;
+    if (typeof s.expiryTimeSec !== 'number' || !Number.isFinite(s.expiryTimeSec)) return true;
+    const waitingForMtg =
+      s.directOutcome === 'LOSS' && s.mtgEnabled && s.mtgOutcome === 'PENDING' && typeof s.mtgTimeSec === 'number';
+    const expectedCloseSec = waitingForMtg ? (s.mtgTimeSec as number) + 60 : s.expiryTimeSec;
+    return nowSec < expectedCloseSec + unverifiableGraceSec;
+  });
+  if (hasBlockingPending) {
     return true;
   }
   return typeof resultHoldUntilMs === 'number' && Number.isFinite(resultHoldUntilMs) && nowMs < resultHoldUntilMs;

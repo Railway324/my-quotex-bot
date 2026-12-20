@@ -1,9 +1,10 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   Brain,
   CheckCircle2,
+  ChevronDown,
   Clock,
   PauseCircle,
   RefreshCw,
@@ -25,6 +26,7 @@ import {
 import { ProfessionalOtcChart } from '../ProfessionalOtcChart';
 import { ColorSpinner } from './ColorSpinner';
 import { MarketSelectorSection } from './MarketSelectorSection';
+import { AiKnowledgePanel } from './AiKnowledgePanel';
 import type { SharedViewContext } from './types';
 
 export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisible: boolean }) {
@@ -56,6 +58,9 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
     scanNote,
     funnelStatus,
     aiKnowledge,
+    aiKnowledgeSync,
+    onSyncAiKnowledge,
+    onImportAiKnowledge,
     clockWindow,
     blockSignalCount,
     blockLabel,
@@ -70,6 +75,8 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
     onDismissRecentResult,
     onRefreshSnapshots,
   } = ctx;
+
+  const [knowledgeExpanded, setKnowledgeExpanded] = useState(false);
 
   const marketList = useMemo(() => {
     const pool = marketType === 'OTC' ? otcMarkets : realMarkets;
@@ -649,20 +656,40 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
           </div>
         </div>
 
-        {/* Self-Learning AI Knowledge Summary Pill */}
-        <div
-          data-testid="ai-knowledge-summary"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-[#050912] px-3 py-2 text-[11px]"
-        >
-          <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-300">
-            <Brain className="w-3.5 h-3.5 shrink-0" />
-            <span>{copy.aiKnowledgeTitle}</span>
-          </span>
-          <span className="font-mono text-slate-300 truncate max-w-full">
-            {knowledgeWinRate !== null
-              ? `${aiKnowledge.totalVerified} tracked (${knowledgeWinRate}% win)${latestKnowledgeRule ? ` · ${latestKnowledgeRule}` : ''}`
-              : 'Learning every settled trade & loss cause in cloud'}
-          </span>
+        {/* Self-Learning AI Knowledge Expandable Summary & Full Panel */}
+        <div className="space-y-2">
+          <button
+            type="button"
+            data-testid="ai-knowledge-summary"
+            onClick={() => setKnowledgeExpanded((v) => !v)}
+            className="w-full flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 hover:border-indigo-500/40 bg-[#050912] px-3 py-2 text-[11px] transition cursor-pointer text-left"
+          >
+            <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-300">
+              <Brain className="w-3.5 h-3.5 shrink-0" />
+              <span>{copy.aiKnowledgeTitle}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-mono text-slate-300 min-w-0 max-w-full">
+              <span className="truncate">
+                {knowledgeWinRate !== null
+                  ? `${aiKnowledge.totalVerified} tracked (${knowledgeWinRate}% win · ${aiKnowledge.directWinRate}% direct)${latestKnowledgeRule ? ` · ${latestKnowledgeRule}` : ''}`
+                  : 'Protected memory · tap for details & backup'}
+              </span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-indigo-300 shrink-0 transition-transform ${
+                  knowledgeExpanded ? 'rotate-180' : ''
+                }`}
+              />
+            </span>
+          </button>
+
+          {knowledgeExpanded && (
+            <AiKnowledgePanel
+              knowledge={aiKnowledge}
+              syncStatus={aiKnowledgeSync}
+              onSyncNow={onSyncAiKnowledge}
+              onImportBackup={onImportAiKnowledge}
+            />
+          )}
         </div>
 
         {/* Primary CTA Row */}

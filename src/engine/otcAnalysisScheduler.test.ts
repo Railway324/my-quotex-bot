@@ -2,17 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   TEN_MIN_WINDOW_MS,
+  UNVERIFIABLE_SETTLE_GRACE_SEC,
   createOtcSignalRecord,
   evaluateTenMinFunnel,
   evaluateWallClockScheduler,
   filterMarketsByMinPayout,
+  hasPendingResultTimedOut,
   isSignalCyclePaused,
   rankOtcCandidates,
+  resolveUnverifiablePendingSignal,
   sanitizeCandlesForChart,
   settleOtcSignal,
   summarizeAccountPerformance,
   type MarketScanCandidate,
 } from './otcAnalysisScheduler.ts';
+import { createInitialAiKnowledgeState, learnFromSettledSignal } from './aiKnowledgeEngine.ts';
 import type { PyQuotexMarketItem } from './pyquotex.ts';
 
 function makeCandidate(overrides: Partial<MarketScanCandidate> = {}): MarketScanCandidate {
@@ -299,3 +303,34 @@ test('isSignalCyclePaused keeps analysis paused while PENDING and through brief 
   });
   assert.equal(cooldownDecision.action, 'WAIT');
 });
+
+test('unverifiable PENDING signal auto-releases pause after grace window without cutting off MTG or polluting AI Knowledge', () => {
+  const entrySec = 1_700_000_040;
+  const cand = makeCandidate({ rawConfidence: 82, validForSignal: true, payout: 85 });
+  const ranked = rankOtcCandidates([cand])[0];
+  const sig = createOtcSignalRecord(ranked, 'AUTO_AI', entrySec, true, entrySec * 1000);
+
+  // Inside grace window: stays paused & not timed out
+  assert.equal(hasPendingResultTimedOut(sig, sig.expiryTimeSec + UNVERIFIABLE_SETTLE_GRACE_SEC - 1), false);
+  assert.equal(isSignalCyclePaused([sig], (sig.expiryTimeSec + 10) * 1000, null), true);
+
+  // Past grace window: direct result unverifiable -> times out & auto-releases pause
+  assert.equal(hasPendingResultTimedOut(sig, sig.expiryTimeSec + UNVERIFIABLE_SETTLE_GRACE_SEC), true);
+  assert.equal(isSignalCyclePaused([sig], (sig.expiryTimeSec + UNVERIFIABLE_SETTLE_GRACE_SEC + 6) * 1000, null), false);
+
+  // When Direct was LOSS and MTG is still live, timeout waits until AFTER MTG candle closes + grace
+  const mtgPending = { ...sig, directOutcome: 'LOSS' as const, mtgOutcome: 'PENDING' as const };
+  assert.equal(hasPendingResultTimedOut(mtgPending, sig.expiryTimeSec + UNVERIFIABLE_SETTLE_GRACE_SEC + 5), false);
+  assert.equal(hasPendingResultTimedOut(mtgPending, sig.mtgTimeSec + 60 + UNVERIFIABLE_SETTLE_GRACE_SEC), true);
+
+  // Neutral resolution never pollutes AI Knowledge
+  const released = resolveUnverifiablePendingSignal(sig, sig.expiryTimeSec + UNVERIFIABLE_SETTLE_GRACE_SEC);
+  assert.equal(released.finalOutcome, 'DRAW');
+  assert.equal(released.netPnl, 0);
+  assert.equal(released.resultUnverified, true);
+  const k0 = createInitialAiKnowledgeState();
+  const k1 = learnFromSettledSignal(k0, released);
+  assert.equal(k1.totalVerified, 0);
+  assert.equal(k1.draws, 0);
+});
+

@@ -18,6 +18,10 @@ import {
   createInitialAiKnowledgeState,
   evaluateAiKnowledgePlan,
   learnFromSettledSignal,
+  mergeAiKnowledgeStates,
+  normalizeAiKnowledgeState,
+  reconcileKnowledgeWithSignals,
+  type AiKnowledgeSyncStatus,
   type PersistentAiKnowledgeState,
 } from '../engine/aiKnowledgeEngine';
 import {
@@ -28,9 +32,11 @@ import {
   createOtcSignalRecord,
   evaluateWallClockScheduler,
   filterMarketsByMinPayout,
+  hasPendingResultTimedOut,
   hasSignalSettledStateChanged,
   isSignalCyclePaused,
   pickTopEligibleMarkets,
+  resolveUnverifiablePendingSignal,
   settleOtcSignal,
   summarizeAccountPerformance,
   type MarketScanCandidate,
@@ -38,7 +44,7 @@ import {
 } from '../engine/otcAnalysisScheduler';
 import {
   clearUserSignalsInCloud,
-  loadAiKnowledgeFromCloud,
+  loadAiKnowledgeWithStatus,
   loadUserPreferences,
   normalizeSignalMode,
   readLocalAiKnowledge,
@@ -169,10 +175,11 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   const preloadInFlightRef = useRef<boolean>(false);
   const lastAutoFocusedSignalIdRef = useRef<string | null>(null);
 
-  // Persistent Self-Learning AI Knowledge (stored permanently in Firestore + localStorage fallback)
+  // Persistent Self-Learning AI Knowledge (3-layer protected: Firestore + Server disk backup + localStorage)
   const [aiKnowledge, setAiKnowledge] = useState<PersistentAiKnowledgeState>(
     () => readLocalAiKnowledge(user.uid) ?? createInitialAiKnowledgeState()
   );
+  const [aiKnowledgeSync, setAiKnowledgeSync] = useState<AiKnowledgeSyncStatus | null>(null);
   const aiKnowledgeRef = useRef<PersistentAiKnowledgeState>(aiKnowledge);
 
   // Firebase account-synced signal history
@@ -281,15 +288,73 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     return () => unsub();
   }, [user.uid, syncRetryKey]);
 
-  // Load permanent AI Knowledge from cloud on login
-  useEffect(() => {
-    void loadAiKnowledgeFromCloud(user.uid).then((loaded) => {
-      if (loaded) {
-        setAiKnowledge(loaded);
-        aiKnowledgeRef.current = loaded;
-      }
-    });
+  // Load & reconcile permanent AI Knowledge across Firestore + Server backup + localStorage on login
+  const syncAiKnowledgeAllLayers = useCallback(async () => {
+    const { state: loaded, status: kStatus } = await loadAiKnowledgeWithStatus(user.uid);
+    let base = loaded ? mergeAiKnowledgeStates(aiKnowledgeRef.current, loaded) : normalizeAiKnowledgeState(aiKnowledgeRef.current);
+    const { nextState, addedCount } = reconcileKnowledgeWithSignals(base, signalsRef.current);
+    base = nextState;
+    aiKnowledgeRef.current = base;
+    setAiKnowledge(base);
+    setAiKnowledgeSync(kStatus);
+    if (addedCount > 0 || (loaded && base.totalVerified > loaded.totalVerified)) {
+      const saved = await saveAiKnowledgeToCloud(user.uid, base);
+      aiKnowledgeRef.current = saved.state;
+      setAiKnowledge(saved.state);
+      setAiKnowledgeSync({
+        localOk: saved.localOk,
+        serverOk: saved.serverOk,
+        cloudOk: saved.cloudOk,
+        lastSyncedAtMs: saved.lastSyncedAtMs,
+        sourceLabel: saved.sourceLabel,
+        error: saved.error,
+      });
+    }
   }, [user.uid]);
+
+  const handleImportAiKnowledge = useCallback(
+    async (imported: PersistentAiKnowledgeState) => {
+      const merged = mergeAiKnowledgeStates(aiKnowledgeRef.current, imported);
+      aiKnowledgeRef.current = merged;
+      setAiKnowledge(merged);
+      const saved = await saveAiKnowledgeToCloud(user.uid, merged);
+      aiKnowledgeRef.current = saved.state;
+      setAiKnowledge(saved.state);
+      setAiKnowledgeSync({
+        localOk: saved.localOk,
+        serverOk: saved.serverOk,
+        cloudOk: saved.cloudOk,
+        lastSyncedAtMs: saved.lastSyncedAtMs,
+        sourceLabel: saved.sourceLabel,
+        error: saved.error,
+      });
+    },
+    [user.uid]
+  );
+
+  useEffect(() => {
+    void syncAiKnowledgeAllLayers();
+  }, [syncAiKnowledgeAllLayers]);
+
+  // Automatically catch up any settled signal that hasn't been learned into AI Knowledge yet
+  useEffect(() => {
+    if (signals.length === 0) return;
+    const { nextState, addedCount } = reconcileKnowledgeWithSignals(aiKnowledgeRef.current, signals);
+    if (addedCount > 0) {
+      aiKnowledgeRef.current = nextState;
+      setAiKnowledge(nextState);
+      void saveAiKnowledgeToCloud(user.uid, nextState).then((saved) => {
+        setAiKnowledgeSync({
+          localOk: saved.localOk,
+          serverOk: saved.serverOk,
+          cloudOk: saved.cloudOk,
+          lastSyncedAtMs: saved.lastSyncedAtMs,
+          sourceLabel: saved.sourceLabel,
+          error: saved.error,
+        });
+      });
+    }
+  }, [signals, user.uid]);
 
   useEffect(() => {
     if (syncState !== 'PERMISSION_DENIED' && syncState !== 'ERROR') return;
@@ -542,6 +607,12 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           snrZone,
           trendContext,
           volatilityRegime,
+          mode:
+            signalModeRef.current === '10m_funnel'
+              ? 'FUNNEL_10M'
+              : signalModeRef.current === '1m'
+              ? 'EVERY_1M'
+              : 'AUTO_AI',
           entryTimeSec: targetEntrySec,
           payoutPct: payout,
         });
@@ -1023,11 +1094,22 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         writeLocalSignalCache(user.uid, next);
         return next;
       });
-      if (sig.finalOutcome !== 'PENDING') {
+      if (sig.finalOutcome !== 'PENDING' && !sig.resultUnverified) {
         const updatedKnowledge = learnFromSettledSignal(aiKnowledgeRef.current, sig);
         aiKnowledgeRef.current = updatedKnowledge;
         setAiKnowledge(updatedKnowledge);
-        void saveAiKnowledgeToCloud(user.uid, updatedKnowledge);
+        void saveAiKnowledgeToCloud(user.uid, updatedKnowledge).then((saved) => {
+          aiKnowledgeRef.current = saved.state;
+          setAiKnowledge(saved.state);
+          setAiKnowledgeSync({
+            localOk: saved.localOk,
+            serverOk: saved.serverOk,
+            cloudOk: saved.cloudOk,
+            lastSyncedAtMs: saved.lastSyncedAtMs,
+            sourceLabel: saved.sourceLabel,
+            error: saved.error,
+          });
+        });
       }
       const res = await saveUserSignalToCloud(user.uid, sig);
       setSyncState(res.syncState);
@@ -1044,7 +1126,8 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     const triggerResultBanner = (settled: SavedOtcSignal) => {
       if (recentResultTimerRef.current) clearTimeout(recentResultTimerRef.current);
       setRecentSettledSignal(settled);
-      const holdUntil = Date.now() + 2500;
+      const isUnverified = Boolean(settled.resultUnverified);
+      const holdUntil = Date.now() + (isUnverified ? 1200 : 2500);
       resultResumeAtMsRef.current = holdUntil;
       setResultResumeAtMs(holdUntil);
 
@@ -1065,7 +1148,11 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         sessionStartRef.current = holdUntil;
         setSessionStartMs(holdUntil);
         setScanNote(
-          languageRef.current === 'bn'
+          isUnverified
+            ? languageRef.current === 'bn'
+              ? `রেজাল্ট শনাক্ত হয়নি (${settled.marketName}) · pause ছেড়ে পরবর্তী সিগন্যাল খোঁজা হচ্ছে...`
+              : `Result unverifiable (${settled.marketName}) · Pause released, scanning for next signal...`
+            : languageRef.current === 'bn'
             ? `রেজাল্ট এসেছে · প্রথম ${top8.length || selectedSymbolsRef.current.length}টি মার্কেট অটো সিলেক্ট, সময় ০ থেকে শুরু হচ্ছে...`
             : `Result settled · Auto-selected top ${top8.length || selectedSymbolsRef.current.length} markets, timer reset to 00:00`
         );
@@ -1076,7 +1163,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
       recentResultTimerRef.current = setTimeout(() => {
         setRecentSettledSignal((cur) => (cur?.id === settled.id ? null : cur));
-      }, 7000);
+      }, isUnverified ? 4500 : 7000);
     };
 
     const checkPending = async () => {
@@ -1188,37 +1275,25 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               }
             }
 
-            if (mergedBars.length === 0) continue;
-
             const evalNowSec = Math.floor(Date.now() / 1000);
             for (const sig of list) {
               // Ensure direct or MTG candle has genuinely closed (either newer minute opened OR +3s grace elapsed)
               const waitingForMtg =
                 sig.directOutcome === 'LOSS' && sig.mtgEnabled && sig.mtgOutcome === 'PENDING';
               const targetCloseSec = waitingForMtg ? sig.mtgTimeSec + 60 : sig.expiryTimeSec;
-              const hasPostCloseBar = mergedBars.some((b) => Math.floor(b.time) >= targetCloseSec);
-              if (!hasPostCloseBar && evalNowSec < targetCloseSec + 3) {
-                continue;
+
+              let settled = sig;
+              if (mergedBars.length > 0) {
+                const hasPostCloseBar = mergedBars.some((b) => Math.floor(b.time) >= targetCloseSec);
+                if (hasPostCloseBar || evalNowSec >= targetCloseSec + 3) {
+                  settled = settleOtcSignal(sig, mergedBars, evalNowSec);
+                }
               }
 
-              let settled = settleOtcSignal(sig, mergedBars, evalNowSec);
-
-              // Prevent ancient orphaned PENDING signals from a dead prior day whose history fell out of feed
-              if (
-                settled.finalOutcome === 'PENDING' &&
-                nowSec - sig.expiryTimeSec > 1200 &&
-                mergedBars.length > 0 &&
-                mergedBars[0].time > sig.entryTimeSec + 120
-              ) {
-                settled = {
-                  ...sig,
-                  exitPrice: sig.entryPrice,
-                  directOutcome: 'DRAW',
-                  mtgOutcome: 'NOT_NEEDED',
-                  finalOutcome: 'DRAW',
-                  netPnl: 0,
-                  settledAtMs: nowSec * 1000,
-                };
+              // If the market's result still cannot be verified after the grace window (even with empty bars/gaps),
+              // release the pause cleanly and continue scanning for the next signal without polluting AI Knowledge.
+              if (settled.finalOutcome === 'PENDING' && hasPendingResultTimedOut(settled, evalNowSec)) {
+                settled = resolveUnverifiablePendingSignal(settled, evalNowSec);
               }
 
               if (hasSignalSettledStateChanged(sig, settled)) {
@@ -1229,7 +1304,15 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               }
             }
           } catch {
-            // Retry next 1s tick
+            // Even when network/feed throws, release pause once the unverifiable grace window expires
+            const errNowSec = Math.floor(Date.now() / 1000);
+            for (const sig of list) {
+              if (hasPendingResultTimedOut(sig, errNowSec)) {
+                const released = resolveUnverifiablePendingSignal(sig, errNowSec);
+                await persistSignal(released);
+                triggerResultBanner(released);
+              }
+            }
           }
         }
       } finally {
@@ -1272,7 +1355,18 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       const signalsInCurrentBlock = signalsRef.current.filter(
         (s) => s.createdAtMs >= win.blockStartMs && s.createdAtMs < win.blockEndMs
       ).length;
-      const activePendingObj = signalsRef.current.find((s) => s.finalOutcome === 'PENDING') ?? null;
+      const activePendingCandidate = signalsRef.current.find((s) => s.finalOutcome === 'PENDING') ?? null;
+      const nowSecForPending = Math.floor(now / 1000);
+      if (activePendingCandidate && hasPendingResultTimedOut(activePendingCandidate, nowSecForPending)) {
+        const released = resolveUnverifiablePendingSignal(activePendingCandidate, nowSecForPending);
+        resultResumeAtMsRef.current = null;
+        setResultResumeAtMs(null);
+        void persistSignal(released);
+      }
+      const activePendingObj =
+        activePendingCandidate && !hasPendingResultTimedOut(activePendingCandidate, nowSecForPending)
+          ? activePendingCandidate
+          : null;
       const hasActivePendingSignal = Boolean(activePendingObj);
       const resultCooldownActive =
         !hasActivePendingSignal &&
@@ -1635,6 +1729,9 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     clockWindow,
     funnelStatus,
     aiKnowledge,
+    aiKnowledgeSync,
+    onSyncAiKnowledge: syncAiKnowledgeAllLayers,
+    onImportAiKnowledge: handleImportAiKnowledge,
     blockSignalCount,
     blockLabel,
     remainingMs,
