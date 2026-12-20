@@ -16,14 +16,26 @@ import type { OtcPatternSignalResult } from '../engine/otcCandlePatterns';
 import type { OtcBlueprintSnapshot } from '../engine/otcBlueprintEngine';
 import {
   createInitialAiKnowledgeState,
+  diagnoseLossCauseDetailed,
   evaluateAiKnowledgePlan,
   learnFromSettledSignal,
   mergeAiKnowledgeStates,
   normalizeAiKnowledgeState,
   reconcileKnowledgeWithSignals,
+  recordBankrollSessionOutcomeToKnowledge,
   type AiKnowledgeSyncStatus,
   type PersistentAiKnowledgeState,
 } from '../engine/aiKnowledgeEngine';
+import {
+  computeAiTradeStake,
+  createDefaultBankrollConfig,
+  getBankrollSessionStatus,
+  MIN_TRADE_STAKE,
+  normalizeBankrollConfig,
+  settleBankrollAfterSignal,
+  startBankrollSession,
+  type BankrollConfig,
+} from '../engine/bankrollManager';
 import {
   AUTO_RESELECT_MARKET_COUNT,
   MIN_PAYOUT_THRESHOLD,
@@ -178,6 +190,13 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   const [aiKnowledgeSync, setAiKnowledgeSync] = useState<AiKnowledgeSyncStatus | null>(null);
   const aiKnowledgeRef = useRef<PersistentAiKnowledgeState>(aiKnowledge);
 
+  // Live Balance / Target Profit (TP) / Stop Loss (SL) Session Manager
+  const [bankroll, setBankroll] = useState<BankrollConfig>(() =>
+    initialPrefs?.bankroll ? normalizeBankrollConfig(initialPrefs.bankroll) : createDefaultBankrollConfig()
+  );
+  const bankrollRef = useRef<BankrollConfig>(bankroll);
+  const settledBankrollIdsRef = useRef<Set<string>>(new Set());
+
   // Firebase account-synced signal history
   const [signals, setSignals] = useState<SavedOtcSignal[]>(() => readLocalSignalCache(user.uid));
   const [syncState, setSyncState] = useState<FirestoreSyncState>('IDLE');
@@ -187,6 +206,10 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   useEffect(() => {
     signalsRef.current = signals;
   }, [signals]);
+
+  useEffect(() => {
+    bankrollRef.current = bankroll;
+  }, [bankroll]);
 
   useEffect(() => {
     aiKnowledgeRef.current = aiKnowledge;
@@ -382,6 +405,11 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         if (typeof prefs.period === 'number' && prefs.period >= 60) {
           setPeriod(prefs.period);
         }
+        if (prefs.bankroll) {
+          const norm = normalizeBankrollConfig(prefs.bankroll);
+          bankrollRef.current = norm;
+          setBankroll(norm);
+        }
       }
       prefsLoadedRef.current = true;
     });
@@ -398,10 +426,11 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         mtgEnabled,
         signalMode,
         language,
+        bankroll,
       });
     }, 300);
     return () => clearTimeout(id);
-  }, [user.uid, focusedSymbol, period, marketType, mtgEnabled, signalMode, language]);
+  }, [user.uid, focusedSymbol, period, marketType, mtgEnabled, signalMode, language, bankroll]);
 
   // Poll PyQuotex status and live markets catalogue + enforce auto-deselect < 77% payout
   const fetchStatusAndMarkets = useCallback(async () => {
@@ -604,7 +633,8 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         const trendContext = pat?.trendContext ?? data.structure.trend;
         const volatilityRegime = pat?.volatilityRegime ?? 'HEALTHY';
 
-        const nowSec = Math.floor(Date.now() / 1000);
+        const nowMsForPlan = Date.now();
+        const nowSec = Math.floor(nowMsForPlan / 1000);
         const targetEntrySec = Math.floor(nowSec / 60) * 60 + 60;
         const bp = data.blueprint;
         const aiPlan = evaluateAiKnowledgePlan(aiKnowledgeRef.current, {
@@ -616,6 +646,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           mode: signalModeRef.current === '1m' ? 'EVERY_1M' : 'AUTO_AI',
           entryTimeSec: targetEntrySec,
           payoutPct: payout,
+          nowMs: nowMsForPlan,
         });
 
         const bpConfirmations: string[] = [];
@@ -1087,20 +1118,81 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     };
   }, [focusedSymbol, period, status?.connected, applyTickToChart]);
 
-  // Persist a signal locally + into Firebase Firestore account + trigger self-learning AI Knowledge on settlement
+  // Persist a signal locally + into Firebase Firestore account + update bankroll + trigger self-learning AI Knowledge on settlement
   const persistSignal = useCallback(
     async (sig: SavedOtcSignal) => {
-      const nextSignals = [sig, ...signalsRef.current.filter((item) => item.id !== sig.id)].slice(0, 200);
+      let enrichedSig = sig;
+      if (sig.finalOutcome === 'LOSS' && !sig.resultUnverified && !sig.lossBreakdown) {
+        const det = diagnoseLossCauseDetailed(sig);
+        enrichedSig = {
+          ...sig,
+          lossBreakdown: {
+            whyLost: det.diagnosis,
+            whatWouldPrevent: det.whatWouldPrevent,
+            whatToFix: det.correctiveAction,
+          },
+        };
+      }
+
+      const nextSignals = [
+        enrichedSig,
+        ...signalsRef.current.filter((item) => item.id !== enrichedSig.id),
+      ].slice(0, 200);
       signalsRef.current = nextSignals;
       setSignals(nextSignals);
       writeLocalSignalCache(user.uid, nextSignals);
-      if (sig.finalOutcome !== 'PENDING' && !sig.resultUnverified) {
-        const updatedKnowledge = learnFromSettledSignal(aiKnowledgeRef.current, sig);
+
+      if (enrichedSig.finalOutcome !== 'PENDING' && !enrichedSig.resultUnverified) {
+        // Settle Bankroll & enforce TP / SL auto-stop cleanly (strictly once per signal ID)
+        if (!settledBankrollIdsRef.current.has(enrichedSig.id)) {
+          settledBankrollIdsRef.current.add(enrichedSig.id);
+          const brResult = settleBankrollAfterSignal(bankrollRef.current, enrichedSig);
+          bankrollRef.current = brResult.bankroll;
+          setBankroll(brResult.bankroll);
+
+          if (
+            brResult.stopReason === 'TARGET_REACHED' ||
+            brResult.stopReason === 'STOP_LOSS_HIT' ||
+            brResult.stopReason === 'INSUFFICIENT_BALANCE'
+          ) {
+            aiRunTokenRef.current += 1;
+            sessionStartRef.current = null;
+            lastBlockIdRef.current = -1;
+            setSessionStartMs(null);
+            setAiRunning(false);
+            aiRunningRef.current = false;
+
+            setScanNote(
+              brResult.stopReason === 'TARGET_REACHED'
+                ? languageRef.current === 'bn'
+                  ? `টার্গেট প্রফিট পূরণ হয়েছে (+$${brResult.bankroll.sessionPnl.toFixed(2)}) · সিগন্যাল অটো বন্ধ হয়েছে।`
+                  : `Target Profit reached (+$${brResult.bankroll.sessionPnl.toFixed(2)}) · Bot signals stopped automatically.`
+                : brResult.stopReason === 'STOP_LOSS_HIT'
+                ? languageRef.current === 'bn'
+                  ? `SL লিমিট পূর্ণ হয়েছে (${brResult.bankroll.sessionPnl.toFixed(2)}$) · ক্যাপিটাল রক্ষায় সিগন্যাল বন্ধ হয়েছে।`
+                  : `Stop Loss limit hit ($${brResult.bankroll.sessionPnl.toFixed(2)}) · Bot signals stopped automatically.`
+                : languageRef.current === 'bn'
+                ? 'ব্যালেন্স $1.00-এর নিচে · সিগন্যাল বন্ধ হয়েছে।'
+                : 'Balance below $1.00 minimum · Bot signals stopped.'
+            );
+          }
+        }
+
+        let updatedKnowledge = learnFromSettledSignal(aiKnowledgeRef.current, enrichedSig);
+        const curBrStop = bankrollRef.current.stopReason;
+        if (curBrStop === 'TARGET_REACHED' || curBrStop === 'STOP_LOSS_HIT') {
+          updatedKnowledge = recordBankrollSessionOutcomeToKnowledge(
+            updatedKnowledge,
+            curBrStop,
+            bankrollRef.current.sessionPnl
+          );
+        }
         aiKnowledgeRef.current = updatedKnowledge;
         setAiKnowledge(updatedKnowledge);
-        void saveAiKnowledgeToCloud(user.uid, updatedKnowledge).then((saved) => {
-          aiKnowledgeRef.current = saved.state;
-          setAiKnowledge(saved.state);
+        void saveAiKnowledgeToCloud(user.uid, updatedKnowledge).then(async (saved) => {
+          const mergedAfterSave = mergeAiKnowledgeStates(saved.state, aiKnowledgeRef.current);
+          aiKnowledgeRef.current = mergedAfterSave;
+          setAiKnowledge(mergedAfterSave);
           setAiKnowledgeSync({
             localOk: saved.localOk,
             serverOk: saved.serverOk,
@@ -1109,9 +1201,76 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
             sourceLabel: saved.sourceLabel,
             error: saved.error,
           });
+
+          try {
+            const dCtrl = new AbortController();
+            const dTimer = setTimeout(() => dCtrl.abort(), 3200);
+            const dRes = await fetch(`/api/ai-knowledge/${encodeURIComponent(user.uid)}/diagnose`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ signal: enrichedSig, bankroll: bankrollRef.current }),
+              signal: dCtrl.signal,
+            }).finally(() => clearTimeout(dTimer));
+            if (!dRes.ok) return;
+            const dJson = (await dRes.json().catch(() => null)) as {
+              ok?: boolean;
+              note?: string | null;
+              whyLost?: string | null;
+              whatWouldPrevent?: string | null;
+              whatToFix?: string | null;
+            } | null;
+            const noteText = dJson?.note?.trim();
+            if (dJson?.ok && noteText && aiKnowledgeRef.current.totalVerified === mergedAfterSave.totalVerified) {
+              const enrichedLossLessons =
+                enrichedSig.finalOutcome === 'LOSS'
+                  ? aiKnowledgeRef.current.recentLossLessons.map((lesson) =>
+                      lesson.id === enrichedSig.id
+                        ? {
+                            ...lesson,
+                            diagnosis: dJson.whyLost?.trim() || lesson.diagnosis,
+                            whatWouldPrevent: dJson.whatWouldPrevent?.trim() || lesson.whatWouldPrevent,
+                            correctiveAction: dJson.whatToFix?.trim() || lesson.correctiveAction,
+                          }
+                        : lesson
+                    )
+                  : aiKnowledgeRef.current.recentLossLessons;
+
+              const enriched: PersistentAiKnowledgeState = {
+                ...aiKnowledgeRef.current,
+                updatedAtMs: Math.max(aiKnowledgeRef.current.updatedAtMs, Date.now()),
+                latestPlanNote: `[Gemini 4 Flash] ${noteText}`,
+                recentLossLessons: enrichedLossLessons,
+              };
+              aiKnowledgeRef.current = enriched;
+              setAiKnowledge(enriched);
+              void saveAiKnowledgeToCloud(user.uid, enriched);
+
+              if (enrichedSig.finalOutcome === 'LOSS' && (dJson.whyLost || dJson.whatWouldPrevent || dJson.whatToFix)) {
+                const updatedLossSignal: SavedOtcSignal = {
+                  ...enrichedSig,
+                  lossBreakdown: {
+                    whyLost: dJson.whyLost?.trim() || enrichedSig.lossBreakdown?.whyLost || '',
+                    whatWouldPrevent:
+                      dJson.whatWouldPrevent?.trim() || enrichedSig.lossBreakdown?.whatWouldPrevent || '',
+                    whatToFix: dJson.whatToFix?.trim() || enrichedSig.lossBreakdown?.whatToFix || '',
+                  },
+                };
+                const patchedList = signalsRef.current.map((item) =>
+                  item.id === enrichedSig.id ? updatedLossSignal : item
+                );
+                signalsRef.current = patchedList;
+                setSignals(patchedList);
+                writeLocalSignalCache(user.uid, patchedList);
+                setRecentSettledSignal((cur) => (cur?.id === enrichedSig.id ? updatedLossSignal : cur));
+                void saveUserSignalToCloud(user.uid, updatedLossSignal);
+              }
+            }
+          } catch {
+            // Non-blocking Gemini 4 Flash diagnosis fallback already recorded locally
+          }
         });
       }
-      const res = await saveUserSignalToCloud(user.uid, sig);
+      const res = await saveUserSignalToCloud(user.uid, enrichedSig);
       setSyncState(res.syncState);
       if (res.error) setSyncError(res.error);
     },
@@ -1140,8 +1299,9 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       }
 
       lastBlockIdRef.current = 0;
+      const brStatus = getBankrollSessionStatus(bankrollRef.current);
 
-      if (aiRunningRef.current) {
+      if (aiRunningRef.current && brStatus.canTrade) {
         sessionStartRef.current = holdUntil;
         setSessionStartMs(holdUntil);
         setScanNote(
@@ -1160,7 +1320,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
       recentResultTimerRef.current = setTimeout(() => {
         setRecentSettledSignal((cur) => (cur?.id === settled.id ? null : cur));
-      }, isUnverified ? 4500 : 7000);
+      }, isUnverified ? 4500 : 9000);
     };
 
     const checkPending = async () => {
@@ -1294,6 +1454,17 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               }
 
               if (hasSignalSettledStateChanged(sig, settled)) {
+                if (settled.finalOutcome === 'LOSS' && !settled.resultUnverified && !settled.lossBreakdown) {
+                  const det = diagnoseLossCauseDetailed(settled);
+                  settled = {
+                    ...settled,
+                    lossBreakdown: {
+                      whyLost: det.diagnosis,
+                      whatWouldPrevent: det.whatWouldPrevent,
+                      whatToFix: det.correctiveAction,
+                    },
+                  };
+                }
                 await persistSignal(settled);
                 if (settled.finalOutcome !== 'PENDING') {
                   triggerResultBanner(settled);
@@ -1390,6 +1561,29 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         signalMode: modeNow,
       });
 
+      const curBankrollStatus = getBankrollSessionStatus(bankrollRef.current);
+      if (!curBankrollStatus.canTrade) {
+        aiRunTokenRef.current += 1;
+        sessionStartRef.current = null;
+        setSessionStartMs(null);
+        setAiRunning(false);
+        aiRunningRef.current = false;
+        setScanNote(
+          curBankrollStatus.stopReason === 'TARGET_REACHED'
+            ? languageRef.current === 'bn'
+              ? 'টার্গেট প্রফিট পূরণ হয়েছে · সিগন্যাল বন্ধ।'
+              : 'Target Profit completed · Bot signals stopped.'
+            : curBankrollStatus.stopReason === 'STOP_LOSS_HIT'
+            ? languageRef.current === 'bn'
+              ? 'স্টপ লস (SL) সীমা পূর্ণ হয়েছে · সিগন্যাল বন্ধ।'
+              : 'Stop Loss limit reached · Bot signals stopped.'
+            : languageRef.current === 'bn'
+            ? 'ব্যালেন্স $1.00 এর কম · সিগন্যাল বন্ধ।'
+            : 'Balance below $1.00 minimum per signal.'
+        );
+        return;
+      }
+
       if (
         !hasActivePendingSignal &&
         !resultCooldownActive &&
@@ -1400,12 +1594,24 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         try {
           const recMode: SavedOtcSignal['mode'] =
             decision.action === 'PUBLISH_EVERY_1M' ? 'EVERY_1M' : 'AUTO_AI';
+          const stakeDecision = computeAiTradeStake({
+            bankroll: bankrollRef.current,
+            candidate: decision.candidate,
+            mtgEnabled: mtgEnabledRef.current,
+            aiKnowledge: aiKnowledgeRef.current,
+          });
           const newSignal = createOtcSignalRecord(
             decision.candidate,
             recMode,
             decision.entryTimeSec,
             mtgEnabledRef.current,
-            now
+            now,
+            {
+              stakeAmount: stakeDecision.stakeAmount,
+              mtgStakeAmount: stakeDecision.mtgStakeAmount,
+              stakeTier: stakeDecision.tier,
+              stakeRationale: stakeDecision.rationale,
+            }
           );
           setRecentSettledSignal(null);
           resultResumeAtMsRef.current = null;
@@ -1416,8 +1622,8 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           setFocusedSymbol(newSignal.symbol);
           setScanNote(
             languageRef.current === 'bn'
-              ? `${newSignal.marketName} সিগন্যাল চলমান · রেজাল্ট না আসা পর্যন্ত অ্যানালাইসিস বন্ধ`
-              : `Signal active (${newSignal.marketName}) · AI analysis paused until result`
+              ? `${newSignal.marketName} সিগন্যাল চলমান ($${stakeDecision.stakeAmount}) · রেজাল্ট না আসা পর্যন্ত অ্যানালাইসিস বন্ধ`
+              : `Signal active (${newSignal.marketName} · $${stakeDecision.stakeAmount} stake) · Paused until result`
           );
           signalsRef.current = [newSignal, ...signalsRef.current.filter((item) => item.id !== newSignal.id)];
           await persistSignal(newSignal);
@@ -1566,13 +1772,80 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     }
   };
 
+  const handleUpdateBankroll = useCallback(
+    (patch: { balance?: number; targetProfit?: number; stopLoss?: number }) => {
+      setBankroll((prev) => {
+        const nextBalance =
+          typeof patch.balance === 'number' && Number.isFinite(patch.balance) && patch.balance >= 0
+            ? Number(patch.balance.toFixed(2))
+            : prev.balance;
+        const nextTp =
+          typeof patch.targetProfit === 'number' && Number.isFinite(patch.targetProfit) && patch.targetProfit >= 0
+            ? Number(patch.targetProfit.toFixed(2))
+            : prev.targetProfit;
+        const nextSl =
+          typeof patch.stopLoss === 'number' && Number.isFinite(patch.stopLoss) && patch.stopLoss >= 0
+            ? Number(patch.stopLoss.toFixed(2))
+            : prev.stopLoss;
+        const updated: BankrollConfig = normalizeBankrollConfig({
+          ...prev,
+          balance: nextBalance,
+          targetProfit: nextTp,
+          stopLoss: nextSl,
+          stopReason: nextBalance >= MIN_TRADE_STAKE && prev.stopReason === 'INSUFFICIENT_BALANCE' ? 'NONE' : prev.stopReason,
+          lastUpdatedAtMs: Date.now(),
+        });
+        bankrollRef.current = updated;
+        return updated;
+      });
+    },
+    []
+  );
+
+  const handleAddBankrollFunds = useCallback((amount: number) => {
+    if (!Number.isFinite(amount) || amount <= 0) return;
+    setBankroll((prev) => {
+      const updated = normalizeBankrollConfig({
+        ...prev,
+        balance: Number((prev.balance + amount).toFixed(2)),
+        stopReason: 'NONE',
+        lastUpdatedAtMs: Date.now(),
+      });
+      bankrollRef.current = updated;
+      return updated;
+    });
+  }, []);
+
+  const handleResetBankrollSession = useCallback(() => {
+    setBankroll((prev) => {
+      const updated = startBankrollSession(prev, Date.now());
+      bankrollRef.current = updated;
+      return updated;
+    });
+  }, []);
+
   const handleToggleAiAuto = () => {
     if (!aiRunning) {
       if (selectedSymbols.length === 0) {
-        setScanNote('Select at least 1 market (≥77% payout) first.');
+        setScanNote(
+          languageRef.current === 'bn'
+            ? 'শুরু করতে কমপক্ষে ১টি মার্কেট (≥77% পেআউট) সিলেক্ট করুন।'
+            : 'Select at least 1 market (≥77% payout) first.'
+        );
+        return;
+      }
+      if (bankrollRef.current.balance < MIN_TRADE_STAKE) {
+        setScanNote(
+          languageRef.current === 'bn'
+            ? 'প্রতি সিগন্যালে ন্যূনতম $1.00 ব্যালেন্স থাকতে হবে। আগে ব্যালেন্স যোগ করুন।'
+            : 'Minimum $1.00 Balance required per signal. Add funds above chart first.'
+        );
         return;
       }
       const start = Date.now();
+      const freshSession = startBankrollSession(bankrollRef.current, start);
+      bankrollRef.current = freshSession;
+      setBankroll(freshSession);
       sessionStartRef.current = start;
       lastBlockIdRef.current = 0;
       setSessionStartMs(start);
@@ -1652,6 +1925,25 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       : Math.min(100, (clockWindow.elapsedMs / TEN_MIN_WINDOW_MS) * 100)
     : 0;
 
+  const bankrollStatus = useMemo(() => getBankrollSessionStatus(bankroll), [bankroll]);
+  const nextAiStake = useMemo(() => {
+    const focusedCand = focusedSymbol ? scanResults[focusedSymbol] : undefined;
+    return computeAiTradeStake({
+      bankroll,
+      candidate: focusedCand
+        ? {
+            symbol: focusedCand.symbol,
+            marketName: focusedCand.marketName,
+            accuracyScore: focusedCand.rawConfidence,
+            payout: focusedCand.payout,
+            setupType: focusedCand.setupType,
+          }
+        : null,
+      mtgEnabled,
+      aiKnowledge,
+    });
+  }, [bankroll, focusedSymbol, scanResults, mtgEnabled, aiKnowledge]);
+
   const copy = useMemo(() => getAppCopy(language), [language]);
 
   const sharedCtx: SharedViewContext = {
@@ -1714,6 +2006,12 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     onRetrySync: () => setSyncRetryKey((k) => k + 1),
     onClearHistory: () => void handleClearHistory(),
     onRefreshSnapshots: () => void refreshLiveSnapshots(),
+    bankroll,
+    bankrollStatus,
+    nextAiStake,
+    onUpdateBankroll: handleUpdateBankroll,
+    onAddBankrollFunds: handleAddBankrollFunds,
+    onResetBankrollSession: handleResetBankrollSession,
   };
 
   return (

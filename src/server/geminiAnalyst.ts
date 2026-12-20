@@ -1,13 +1,25 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
+import {
+  buildKnowledgeTransferContext,
+  diagnoseLossCauseDetailed,
+  type PersistentAiKnowledgeState,
+} from '../engine/aiKnowledgeEngine.ts';
+import type { BankrollConfig } from '../engine/bankrollManager.ts';
 import { isTrapFreeCandidate } from '../engine/strategies.ts';
 import type { MarketAnalysisCard, SignalRecord } from '../engine/types.ts';
+import type { SavedOtcSignal } from '../services/firebaseClient.ts';
+
+export const ACTIVE_GEMINI_MODEL_ID = 'gemini-helium';
+export const ACTIVE_GEMINI_MODEL_LABEL = 'Gemini 4 Flash';
 
 export class GeminiOtcAnalyst {
   private client: GoogleGenAI | null = null;
   private lastError: string | null = null;
   private status: 'READY' | 'ACTIVE' | 'UNCONFIGURED' | 'ERROR' = 'UNCONFIGURED';
+  private knowledgeProvider: ((uid?: string) => PersistentAiKnowledgeState | null) | null = null;
 
-  constructor() {
+  constructor(knowledgeProvider?: (uid?: string) => PersistentAiKnowledgeState | null) {
+    this.knowledgeProvider = knowledgeProvider ?? null;
     const key = process.env.GEMINI_API_KEY?.trim();
     if (key && key !== 'MY_GEMINI_API_KEY') {
       this.client = new GoogleGenAI({
@@ -22,15 +34,36 @@ export class GeminiOtcAnalyst {
     }
   }
 
+  public setKnowledgeProvider(provider: (uid?: string) => PersistentAiKnowledgeState | null): void {
+    this.knowledgeProvider = provider;
+  }
+
+  private resolveTransferredKnowledge(
+    explicitKnowledge?: PersistentAiKnowledgeState | null,
+    symbol?: string,
+    uid?: string
+  ) {
+    const state = explicitKnowledge ?? this.knowledgeProvider?.(uid) ?? null;
+    return buildKnowledgeTransferContext(state, symbol);
+  }
+
   public getStatus() {
+    const transferred = this.resolveTransferredKnowledge(null);
     return {
       geminiConfigured: Boolean(this.client),
       geminiStatus: this.status,
       geminiLastError: this.lastError,
+      modelId: ACTIVE_GEMINI_MODEL_ID,
+      modelLabel: ACTIVE_GEMINI_MODEL_LABEL,
+      knowledgeTransferred: transferred.hasKnowledge,
+      transferredVerifiedCount: transferred.totalVerified,
     };
   }
 
-  public async evaluateCandidateLock(candidate: MarketAnalysisCard): Promise<{
+  public async evaluateCandidateLock(
+    candidate: MarketAnalysisCard,
+    explicitKnowledge?: PersistentAiKnowledgeState | null
+  ): Promise<{
     approved: boolean;
     rationale: string;
   }> {
@@ -55,6 +88,7 @@ export class GeminiOtcAnalyst {
     }% / Seller ${candidate.indicators.anatomy.sellerPowerPct}%).`;
 
     const trapCleared = candidate.validForSignal || isTrapFreeCandidate(candidate);
+    const transfer = this.resolveTransferredKnowledge(explicitKnowledge, candidate.symbol);
 
     if (!this.client) {
       return {
@@ -100,33 +134,38 @@ export class GeminiOtcAnalyst {
         sellerPowerPct: candidate.indicators.anatomy.sellerPowerPct,
       });
 
-      const apiCall = this.client.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `Evaluate this Quotex OTC 1-minute binary candidate using Candlestick Pattern, Buyer/Seller Psychology, OTC Trend, Reversal vs Continuation context, and OTC Trap Filters. Reject any unconfirmed fresh breakout/breakdown, <6m repeated-level trap, chop/doji ping-pong, or opposing-wick climax trap. If trap filters passed and OHLC psychology supports the trade, approve and explain in 1 crisp sentence how the candle psychology + pattern wins.\n\nSnapshot: ${prompt}`,
-        config: {
-          systemInstruction:
-            'You are an institutional Quotex OTC quantitative price-action & candle-psychology analyst. Approve clean trap-cleared Reversal or Continuation setups and return JSON.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
+      const apiCall = this.client.interactions.create({
+        model: ACTIVE_GEMINI_MODEL_ID,
+        system_instruction:
+          'You are an institutional Quotex OTC quantitative price-action & candle-psychology analyst powered by Gemini 4 Flash. Incorporate all transferred historical Self-Learning AI Knowledge rules & pair history strictly before approving. Return concise JSON only.',
+        input: `Evaluate this Quotex OTC 1-minute binary candidate using Candlestick Pattern, Buyer/Seller Psychology, OTC Trend, Reversal vs Continuation context, OTC Trap Filters, and the Transferred Historical Knowledge below. Reject any unconfirmed fresh breakout/breakdown, <6m repeated-level trap, chop/doji ping-pong, opposing-wick climax trap, or setup flagged as weak in transferred memory. If trap filters pass and OHLC psychology supports the trade, approve and explain in 1 crisp sentence.\n\n${transfer.summaryPrompt}\n\nSnapshot: ${prompt}`,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
             properties: {
-              approved: { type: Type.BOOLEAN },
-              rationale: { type: Type.STRING },
+              approved: { type: 'boolean' },
+              rationale: { type: 'string' },
             },
             required: ['approved', 'rationale'],
           },
         },
+        store: false,
       });
 
-      const response = await Promise.race([
+      const interaction = await Promise.race([
         apiCall,
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Gemini confirmation timeout')), 1300)
+          setTimeout(() => reject(new Error('Gemini confirmation timeout')), 1400)
         ),
       ]);
 
-      const raw = (response.text ?? '').trim();
-      const parsed = JSON.parse(raw) as { approved?: boolean; rationale?: string };
+      const raw = (interaction.output_text ?? '').trim();
+      const parsed = JSON.parse(raw || '{}') as { approved?: boolean; rationale?: string };
       this.status = 'READY';
       this.lastError = null;
 
@@ -148,13 +187,18 @@ export class GeminiOtcAnalyst {
     }
   }
 
-  public async diagnoseCompletedSignal(signal: SignalRecord): Promise<{
+  public async diagnoseCompletedSignal(
+    signal: SignalRecord,
+    explicitKnowledge?: PersistentAiKnowledgeState | null
+  ): Promise<{
     diagnosis: string | null;
     winningPattern: string | null;
   }> {
     const isWin = signal.finalOutcome === 'DIRECT_WIN' || signal.finalOutcome === 'MTG_WIN';
     const isLoss = signal.finalOutcome === 'LOSS';
     if (!isWin && !isLoss) return { diagnosis: null, winningPattern: null };
+
+    const transfer = this.resolveTransferredKnowledge(explicitKnowledge, signal.symbol);
 
     if (!this.client) {
       if (isWin) {
@@ -173,9 +217,13 @@ export class GeminiOtcAnalyst {
 
     try {
       this.status = 'ACTIVE';
-      const apiCall = this.client.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `Analyze this completed 1-minute OTC trade and give a concise ${isWin ? 'winning candle psychology & pattern lesson' : 'trap/failure diagnosis & improvement rule'} under 26 words. Do not claim model retraining.\n\nRecord: ${JSON.stringify({
+      const apiCall = this.client.interactions.create({
+        model: ACTIVE_GEMINI_MODEL_ID,
+        system_instruction:
+          'Return concise JSON with one empirical OTC candle psychology & trap-prevention lesson that builds upon transferred historical AI knowledge.',
+        input: `Analyze this completed 1-minute OTC trade against our transferred historical knowledge and give a concise ${
+          isWin ? 'winning candle psychology & pattern lesson' : 'trap/failure diagnosis & improvement rule'
+        } under 26 words. Do not claim model weight retraining.\n\n${transfer.summaryPrompt}\n\nRecord: ${JSON.stringify({
           market: signal.marketName,
           direction: signal.direction,
           setupType: signal.setupType ?? null,
@@ -190,27 +238,31 @@ export class GeminiOtcAnalyst {
           mtgOutcome: signal.mtgOutcome,
           finalOutcome: signal.finalOutcome,
         })}`,
-        config: {
-          systemInstruction: 'Return JSON with concise empirical OTC candle psychology observation only.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
             properties: {
-              note: { type: Type.STRING },
+              note: { type: 'string' },
             },
             required: ['note'],
           },
         },
+        store: false,
       });
 
-      const response = await Promise.race([
+      const interaction = await Promise.race([
         apiCall,
         new Promise<never>((_, reject) =>
           setTimeout(() => reject(new Error('Gemini diagnosis timeout')), 2500)
         ),
       ]);
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as { note?: string };
+      const parsed = JSON.parse((interaction.output_text ?? '{}').trim() || '{}') as { note?: string };
       this.status = 'READY';
       this.lastError = null;
       const note = parsed.note?.trim() || null;
@@ -232,6 +284,155 @@ export class GeminiOtcAnalyst {
             diagnosis: `${signal.marketName} ${signal.direction} failed (${signal.candleStructure}; RSI ${signal.indicatorSummary.rsi9.toFixed(1)}).`,
             winningPattern: null,
           };
+    }
+  }
+
+  public async diagnoseSavedSignal(
+    signal: SavedOtcSignal,
+    explicitKnowledge?: PersistentAiKnowledgeState | null,
+    uid?: string,
+    bankroll?: Partial<BankrollConfig> | null
+  ): Promise<{
+    note: string | null;
+    whyLost: string | null;
+    whatWouldPrevent: string | null;
+    whatToFix: string | null;
+    modelId: string;
+    modelLabel: string;
+    knowledgeTransferredCount: number;
+  }> {
+    const isWin = signal.finalOutcome === 'DIRECT_WIN' || signal.finalOutcome === 'MTG_WIN';
+    const isLoss = signal.finalOutcome === 'LOSS';
+    const transfer = this.resolveTransferredKnowledge(explicitKnowledge, signal.symbol, uid);
+    if (!isWin && !isLoss) {
+      return {
+        note: null,
+        whyLost: null,
+        whatWouldPrevent: null,
+        whatToFix: null,
+        modelId: ACTIVE_GEMINI_MODEL_ID,
+        modelLabel: ACTIVE_GEMINI_MODEL_LABEL,
+        knowledgeTransferredCount: transfer.totalVerified,
+      };
+    }
+
+    const detLoss = isLoss ? diagnoseLossCauseDetailed(signal) : null;
+    const fallbackNote = isWin
+      ? `${signal.finalOutcome === 'DIRECT_WIN' ? 'Direct Win' : 'MTG Win'} reinforced on ${signal.marketName}: ${signal.setupType ?? 'SETUP'} @ ${String(signal.snrZone ?? 'MID_RANGE').replace(/_/g, ' ')} (${signal.trendContext ?? signal.trendLabel}).`
+      : detLoss!.correctiveAction;
+
+    if (!this.client) {
+      return {
+        note: fallbackNote,
+        whyLost: detLoss ? detLoss.diagnosis : null,
+        whatWouldPrevent: detLoss ? detLoss.whatWouldPrevent : null,
+        whatToFix: detLoss ? detLoss.correctiveAction : null,
+        modelId: ACTIVE_GEMINI_MODEL_ID,
+        modelLabel: ACTIVE_GEMINI_MODEL_LABEL,
+        knowledgeTransferredCount: transfer.totalVerified,
+      };
+    }
+
+    try {
+      this.status = 'ACTIVE';
+      const apiCall = this.client.interactions.create({
+        model: ACTIVE_GEMINI_MODEL_ID,
+        system_instruction: isLoss
+          ? 'You are Gemini 4 Flash OTC trading analyst. Using transferred historical Self-Learning AI Knowledge and this lost trade, diagnose in JSON: note (<22 words summary), whyLost (<20 words exact cause), whatWouldPrevent (<20 words prevention filter), whatToFix (<20 words rule & stake sizing adjustment).'
+          : 'You are Gemini 4 Flash OTC trading analyst. Using the transferred historical Self-Learning AI Knowledge and this winning trade, return 1 sharp empirical observation + steady account compounding note (<24 words) as JSON.',
+        input: `${transfer.summaryPrompt}\n\nSettled Trade: ${JSON.stringify({
+          marketName: signal.marketName,
+          direction: signal.direction,
+          mode: signal.mode,
+          setupType: signal.setupType ?? null,
+          snrZone: signal.snrZone ?? null,
+          trendContext: signal.trendContext ?? signal.trendLabel,
+          candlePattern: signal.candlePattern ?? null,
+          volatilityRegime: signal.volatilityRegime ?? null,
+          confidence: signal.confidence,
+          accuracyScore: signal.accuracyScore,
+          finalOutcome: signal.finalOutcome,
+          directOutcome: signal.directOutcome,
+          mtgOutcome: signal.mtgOutcome,
+          stakeAmount: signal.stakeAmount ?? 1,
+          mtgStakeAmount: signal.mtgStakeAmount ?? null,
+          netPnl: signal.netPnl,
+          bankroll: bankroll
+            ? {
+                balance: bankroll.balance,
+                targetProfit: bankroll.targetProfit,
+                stopLoss: bankroll.stopLoss,
+                sessionPnl: bankroll.sessionPnl,
+              }
+            : null,
+          confirmations: signal.confirmations,
+          reason: signal.reason,
+        })}`,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: isLoss
+            ? {
+                type: 'object',
+                properties: {
+                  note: { type: 'string' },
+                  whyLost: { type: 'string' },
+                  whatWouldPrevent: { type: 'string' },
+                  whatToFix: { type: 'string' },
+                },
+                required: ['note', 'whyLost', 'whatWouldPrevent', 'whatToFix'],
+              }
+            : {
+                type: 'object',
+                properties: {
+                  note: { type: 'string' },
+                },
+                required: ['note'],
+              },
+        },
+        store: false,
+      });
+
+      const interaction = await Promise.race([
+        apiCall,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Gemini saved signal diagnosis timeout')), 2400)
+        ),
+      ]);
+
+      const parsed = JSON.parse((interaction.output_text ?? '{}').trim() || '{}') as {
+        note?: string;
+        whyLost?: string;
+        whatWouldPrevent?: string;
+        whatToFix?: string;
+      };
+      this.status = 'READY';
+      this.lastError = null;
+      return {
+        note: parsed.note?.trim() || fallbackNote,
+        whyLost: isLoss ? parsed.whyLost?.trim() || detLoss?.diagnosis || null : null,
+        whatWouldPrevent: isLoss ? parsed.whatWouldPrevent?.trim() || detLoss?.whatWouldPrevent || null : null,
+        whatToFix: isLoss ? parsed.whatToFix?.trim() || detLoss?.correctiveAction || null : null,
+        modelId: ACTIVE_GEMINI_MODEL_ID,
+        modelLabel: ACTIVE_GEMINI_MODEL_LABEL,
+        knowledgeTransferredCount: transfer.totalVerified,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gemini diagnosis error';
+      this.status = 'ERROR';
+      this.lastError = msg;
+      return {
+        note: fallbackNote,
+        whyLost: detLoss ? detLoss.diagnosis : null,
+        whatWouldPrevent: detLoss ? detLoss.whatWouldPrevent : null,
+        whatToFix: detLoss ? detLoss.correctiveAction : null,
+        modelId: ACTIVE_GEMINI_MODEL_ID,
+        modelLabel: ACTIVE_GEMINI_MODEL_LABEL,
+        knowledgeTransferredCount: transfer.totalVerified,
+      };
     }
   }
 }

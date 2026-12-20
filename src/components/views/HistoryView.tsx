@@ -221,10 +221,20 @@ export function HistoryView({ ctx }: { ctx: SharedViewContext }) {
                       <span className="font-mono text-[11px] text-slate-400">
                         {formatSymbolPrice(s.entryPrice, s.symbol)}
                       </span>
+                      {typeof s.stakeAmount === 'number' && (
+                        <span className="font-mono text-[10px] font-bold text-indigo-300">
+                          ${s.stakeAmount}
+                        </span>
+                      )}
                     </div>
                     <div className="text-xs sm:text-sm font-bold text-white truncate">
                       {s.marketName}
                     </div>
+                    {isLoss && s.lossBreakdown && (
+                      <div className="text-[10px] text-rose-300/85 truncate">
+                        {s.lossBreakdown.whatToFix}
+                      </div>
+                    )}
                   </div>
                 </div>
 

@@ -264,7 +264,13 @@ export function createOtcSignalRecord(
   mode: SavedOtcSignal['mode'],
   entryTimeSec: number,
   mtgEnabled: boolean,
-  nowMs: number
+  nowMs: number,
+  stakeMeta?: {
+    stakeAmount: number;
+    mtgStakeAmount: number;
+    stakeTier?: string;
+    stakeRationale?: string;
+  }
 ): SavedOtcSignal {
   const id = `${candidate.symbol}-${entryTimeSec}-${nowMs}`;
   const mtgTimeSec = entryTimeSec + 60;
@@ -302,6 +308,14 @@ export function createOtcSignalRecord(
     finalOutcome: 'PENDING',
     netPnl: 0,
     mtgEnabled,
+    ...(stakeMeta
+      ? {
+          stakeAmount: stakeMeta.stakeAmount,
+          mtgStakeAmount: stakeMeta.mtgStakeAmount,
+          stakeTier: stakeMeta.stakeTier,
+          stakeRationale: stakeMeta.stakeRationale,
+        }
+      : {}),
     createdAtMs: nowMs,
     settledAtMs: null,
   };
@@ -389,6 +403,14 @@ export function settleOtcSignal(
 
   const entryCandle = findCandleForMinute(candles1m, signal.entryTimeSec);
   const payoutRatio = Math.max(0.1, signal.payout / 100);
+  const stake =
+    typeof signal.stakeAmount === 'number' && Number.isFinite(signal.stakeAmount) && signal.stakeAmount >= 1
+      ? signal.stakeAmount
+      : 1;
+  const mtgStake =
+    typeof signal.mtgStakeAmount === 'number' && Number.isFinite(signal.mtgStakeAmount) && signal.mtgStakeAmount >= 1
+      ? signal.mtgStakeAmount
+      : Number((stake * MTG_STAKE_MULTIPLIER).toFixed(2));
   const entryCloseReady = nowSec >= signal.expiryTimeSec + 1;
 
   if (!entryCandle || !entryCloseReady) {
@@ -404,7 +426,7 @@ export function settleOtcSignal(
       directOutcome: 'WIN',
       mtgOutcome: 'NOT_NEEDED',
       finalOutcome: 'DIRECT_WIN',
-      netPnl: Number(payoutRatio.toFixed(2)),
+      netPnl: Number((stake * payoutRatio).toFixed(2)),
       settledAtMs: nowSec * 1000,
     };
   }
@@ -430,7 +452,7 @@ export function settleOtcSignal(
       directOutcome: 'LOSS',
       mtgOutcome: 'NOT_NEEDED',
       finalOutcome: 'LOSS',
-      netPnl: -1,
+      netPnl: Number((-stake).toFixed(2)),
       settledAtMs: nowSec * 1000,
     };
   }
@@ -459,7 +481,7 @@ export function settleOtcSignal(
       directOutcome: 'LOSS',
       mtgOutcome: 'WIN',
       finalOutcome: 'MTG_WIN',
-      netPnl: Number((MTG_STAKE_MULTIPLIER * payoutRatio - 1).toFixed(2)),
+      netPnl: Number((mtgStake * payoutRatio - stake).toFixed(2)),
       settledAtMs: nowSec * 1000,
     };
   }
@@ -472,7 +494,7 @@ export function settleOtcSignal(
       directOutcome: 'LOSS',
       mtgOutcome: 'DRAW',
       finalOutcome: 'DRAW',
-      netPnl: -1,
+      netPnl: Number((-stake).toFixed(2)),
       settledAtMs: nowSec * 1000,
     };
   }
@@ -485,7 +507,7 @@ export function settleOtcSignal(
     directOutcome: 'LOSS',
     mtgOutcome: 'LOSS',
     finalOutcome: 'LOSS',
-    netPnl: Number((-(1 + MTG_STAKE_MULTIPLIER)).toFixed(2)),
+    netPnl: Number((-(stake + mtgStake)).toFixed(2)),
     settledAtMs: nowSec * 1000,
   };
 }

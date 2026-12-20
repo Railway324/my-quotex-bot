@@ -59,7 +59,7 @@ export class SniperService {
   private store: PersistedSniperStore;
   private otcFeed = new OtcFeedClient();
   private biquote = new BiquoteClient();
-  private gemini = new GeminiOtcAnalyst();
+  private gemini: GeminiOtcAnalyst;
   private otcMarkets: QxSymbolInfo[] = [];
   private availableMarkets: QxSymbolInfo[] = [];
   private analyses: MarketAnalysisCard[] = [];
@@ -79,7 +79,8 @@ export class SniperService {
   private tickTimer: NodeJS.Timeout | null = null;
   private broadcastTimer: NodeJS.Timeout | null = null;
 
-  constructor() {
+  constructor(geminiAnalyst?: GeminiOtcAnalyst) {
+    this.gemini = geminiAnalyst ?? new GeminiOtcAnalyst();
     this.store = loadStore();
     this.otcFeed.restoreQuotaState(this.store.quotaState);
     this.knownUnlockedSymbols = new Set(this.otcFeed.getStatus().unlockedSymbols ?? []);

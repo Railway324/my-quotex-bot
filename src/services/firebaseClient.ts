@@ -1,4 +1,5 @@
 import { getApps, initializeApp, type FirebaseApp } from 'firebase/app';
+import type { BankrollConfig } from '../engine/bankrollManager';
 import {
   mergeAiKnowledgeStates,
   normalizeAiKnowledgeState,
@@ -103,6 +104,15 @@ export interface SavedOtcSignal {
   finalOutcome: SignalOutcome;
   netPnl: number;
   mtgEnabled: boolean;
+  stakeAmount?: number;
+  mtgStakeAmount?: number;
+  stakeTier?: string;
+  stakeRationale?: string;
+  lossBreakdown?: {
+    whyLost: string;
+    whatWouldPrevent: string;
+    whatToFix: string;
+  };
   resultUnverified?: boolean;
   createdAtMs: number;
   settledAtMs: number | null;
@@ -341,6 +351,7 @@ export interface UserOtcPreferences {
   mtgEnabled?: boolean;
   signalMode?: SignalFrequencyMode | '10m';
   language?: AppLanguage;
+  bankroll?: BankrollConfig;
 }
 
 export function normalizeSignalMode(raw: unknown): SignalFrequencyMode {

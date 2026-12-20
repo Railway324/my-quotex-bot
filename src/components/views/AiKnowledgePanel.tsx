@@ -22,6 +22,7 @@ import { formatUtc6 } from '../../engine/pyquotex';
 interface AiKnowledgePanelProps {
   knowledge: PersistentAiKnowledgeState;
   syncStatus: AiKnowledgeSyncStatus | null;
+  nowMs?: number;
   onSyncNow: () => Promise<void>;
   onImportBackup: (imported: PersistentAiKnowledgeState) => Promise<void>;
 }
@@ -29,6 +30,7 @@ interface AiKnowledgePanelProps {
 export function AiKnowledgePanel({
   knowledge,
   syncStatus,
+  nowMs,
   onSyncNow,
   onImportBackup,
 }: AiKnowledgePanelProps) {
@@ -36,7 +38,8 @@ export function AiKnowledgePanel({
   const [syncing, setSyncing] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  const insights = useMemo(() => getAiKnowledgeInsights(knowledge), [knowledge]);
+  const effectiveNow = nowMs ?? Date.now();
+  const insights = useMemo(() => getAiKnowledgeInsights(knowledge, effectiveNow), [knowledge, effectiveNow]);
 
   const handleSync = async () => {
     setSyncing(true);
@@ -117,7 +120,7 @@ export function AiKnowledgePanel({
               Protected Memory: {syncStatus?.sourceLabel ?? 'Local + Server + Cloud'}
             </div>
             <div className="text-[10px] text-slate-400 font-mono">
-              Schema v{knowledge.version} · {knowledge.processedSignalIds.length} unique IDs ·{' '}
+              Gemini 4 Flash · Knowledge Transfer Active · v{knowledge.version} · {knowledge.processedSignalIds.length} unique IDs ·{' '}
               {knowledge.recentLossLessons.length} loss lessons
             </div>
           </div>
@@ -255,18 +258,24 @@ export function AiKnowledgePanel({
         </div>
 
         <div className="rounded-lg border border-rose-500/20 bg-[#050912] p-2.5 space-y-1.5">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-rose-400">
-            <AlertTriangle className="w-3.5 h-3.5" />
-            <span>Weak / Avoided Traps</span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-rose-400">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              <span>Weak / Avoided Traps</span>
+            </div>
+            <span className="font-mono text-[9px] text-amber-300/90">15m Auto-Expiry</span>
           </div>
           {insights.weakSetups.length === 0 && insights.weakPairs.length === 0 ? (
-            <div className="text-[10px] text-slate-500">No repeated losing setups flagged yet.</div>
+            <div className="text-[10px] text-slate-500">
+              No markets in 15m trap cooldown. All eligible pairs ready for signals.
+            </div>
           ) : (
             <div className="space-y-1">
               {insights.weakSetups.map((item) => (
                 <div key={`ws-${item.key}`} className="flex items-center justify-between gap-2 text-[10px]">
                   <span className="text-slate-200 truncate">{item.label}</span>
                   <span className="font-mono text-rose-400 shrink-0">
+                    {item.cooldownLabel ? `${item.cooldownLabel} · ` : ''}
                     {item.winRate}% ({item.wins}W/{item.losses}L)
                   </span>
                 </div>
@@ -275,7 +284,7 @@ export function AiKnowledgePanel({
                 <div key={`wp-${item.key}`} className="flex items-center justify-between gap-2 text-[10px]">
                   <span className="text-amber-200 truncate">{item.label}</span>
                   <span className="font-mono text-amber-300 shrink-0">
-                    {item.winRate}% ({item.wins}W/{item.losses}L)
+                    {item.cooldownLabel ?? `${item.winRate}% (${item.wins}W/${item.losses}L)`}
                   </span>
                 </div>
               ))}
@@ -283,6 +292,28 @@ export function AiKnowledgePanel({
           )}
         </div>
       </div>
+
+      {/* AI Capital Growth & Stake Strategy Memory */}
+      {knowledge.moneyManagement && (
+        <div
+          data-testid="ai-capital-growth-card"
+          className="rounded-lg border border-cyan-500/20 bg-[#050912] p-2.5 space-y-1"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="font-semibold text-cyan-300">
+              AI Account Growth & Stake Memory (Min $1)
+            </span>
+            <span className="font-mono text-[10px] text-slate-300">
+              Risk {knowledge.moneyManagement.optimalRiskPct.toFixed(1)}% · Tier{' '}
+              {knowledge.moneyManagement.bestCompoundingTier} · TP {knowledge.moneyManagement.targetHitsCount} / SL{' '}
+              {knowledge.moneyManagement.stopLossHitsCount}
+            </span>
+          </div>
+          <div className="text-[10px] text-slate-300 leading-snug">
+            {knowledge.moneyManagement.growthRuleNote}
+          </div>
+        </div>
+      )}
 
       {/* Confidence Calibration & UTC+6 Hours */}
       {(insights.confidenceCalibration.length > 0 ||
@@ -373,7 +404,10 @@ export function AiKnowledgePanel({
                     {formatUtc6(lesson.timestampMs).slice(11, 16)} UTC+6
                   </span>
                 </div>
-                <div className="text-slate-300 leading-snug">{lesson.diagnosis}</div>
+                <div className="text-slate-300 leading-snug">Why: {lesson.diagnosis}</div>
+                {lesson.whatWouldPrevent && (
+                  <div className="text-cyan-300/90 leading-snug">Prevent: {lesson.whatWouldPrevent}</div>
+                )}
                 <div className="text-emerald-300/90 leading-snug">Fix: {lesson.correctiveAction}</div>
               </div>
             ))}

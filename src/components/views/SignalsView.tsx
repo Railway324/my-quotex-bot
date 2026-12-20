@@ -7,8 +7,13 @@ import {
   ChevronDown,
   Clock,
   PauseCircle,
+  Plus,
   RefreshCw,
+  RotateCcw,
+  ShieldAlert,
   Square,
+  Target,
+  Wallet,
   X,
   XCircle,
   Zap,
@@ -72,9 +77,16 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
     onDismissSpotlight,
     onDismissRecentResult,
     onRefreshSnapshots,
+    bankroll,
+    bankrollStatus,
+    nextAiStake,
+    onUpdateBankroll,
+    onAddBankrollFunds,
+    onResetBankrollSession,
   } = ctx;
 
   const [knowledgeExpanded, setKnowledgeExpanded] = useState(false);
+  const [depositDraft, setDepositDraft] = useState('10');
 
   const marketList = useMemo(() => {
     const pool = marketType === 'OTC' ? otcMarkets : realMarkets;
@@ -210,6 +222,221 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
         })}
       </div>
 
+      {/* Balance / Target Profit (TP) / Stop Loss (SL) + AI Stake Manager Bar (Above Chart) */}
+      <section
+        data-testid="bankroll-manager-bar"
+        className="rounded-2xl border border-slate-800/90 bg-[#0B1220] p-3 sm:p-4 space-y-2.5"
+      >
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-stretch">
+          {/* Balance + Quick Deposit */}
+          <div className="md:col-span-4 rounded-xl border border-slate-800/90 bg-[#050912] px-3 py-2 flex flex-col justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                <Wallet className="w-3.5 h-3.5 text-[#16C784]" />
+                <span>{copy.balanceLabel} ($)</span>
+              </span>
+              <span
+                className={`font-mono text-[11px] font-bold tabular-nums ${
+                  bankroll.sessionPnl > 0
+                    ? 'text-[#16C784]'
+                    : bankroll.sessionPnl < 0
+                    ? 'text-[#EA3943]'
+                    : 'text-slate-400'
+                }`}
+              >
+                {copy.sessionPnlLabel}: {bankroll.sessionPnl >= 0 ? '+' : '-'}$
+                {Math.abs(bankroll.sessionPnl).toFixed(2)}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <div className="relative flex-1 min-w-0">
+                <span className="absolute left-2.5 top-1/2 -translate-y-1/2 font-mono text-xs font-bold text-[#16C784]">
+                  $
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  aria-label="Account Balance"
+                  data-testid="bankroll-balance-input"
+                  value={bankroll.balance}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    onUpdateBankroll({ balance: Number.isFinite(val) && val >= 0 ? val : 0 });
+                  }}
+                  className="w-full min-h-[34px] rounded-lg border border-slate-700/80 bg-[#0B1220] pl-6 pr-2 py-1 font-mono text-sm font-extrabold text-white tabular-nums focus:border-[#16C784] focus:outline-none"
+                />
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  aria-label="Add balance amount"
+                  data-testid="bankroll-add-input"
+                  value={depositDraft}
+                  onChange={(e) => setDepositDraft(e.target.value)}
+                  className="w-12 min-h-[34px] rounded-lg border border-slate-700/80 bg-[#0B1220] px-1.5 py-1 font-mono text-xs font-bold text-slate-200 text-center tabular-nums focus:border-[#22D3EE] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  data-testid="bankroll-add-btn"
+                  onClick={() => {
+                    const amt = parseFloat(depositDraft);
+                    if (Number.isFinite(amt) && amt > 0) onAddBankrollFunds(amt);
+                  }}
+                  className="min-h-[34px] inline-flex items-center gap-0.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-2 py-1 text-[11px] font-bold text-[#16C784] transition cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>$</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Target Profit (TP) */}
+          <div className="md:col-span-3 rounded-xl border border-slate-800/90 bg-[#050912] px-3 py-2 flex flex-col justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                <Target className="w-3.5 h-3.5 text-[#22D3EE]" />
+                <span>{copy.targetProfitLabel} ($)</span>
+              </span>
+              <span
+                data-testid="bankroll-remaining-tp"
+                className="font-mono text-[11px] font-bold text-[#22D3EE] tabular-nums"
+              >
+                {copy.remainingTargetLabel}: ${bankrollStatus.remainingTarget.toFixed(2)}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <span className="absolute left-2.5 top-1/2 -translate-y-1/2 font-mono text-xs font-bold text-[#22D3EE]">
+                  $
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  aria-label="Target Profit"
+                  data-testid="bankroll-tp-input"
+                  value={bankroll.targetProfit}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    onUpdateBankroll({ targetProfit: Number.isFinite(val) && val >= 0 ? val : 0 });
+                  }}
+                  className="w-full min-h-[34px] rounded-lg border border-slate-700/80 bg-[#0B1220] pl-6 pr-2 py-1 font-mono text-sm font-extrabold text-white tabular-nums focus:border-[#22D3EE] focus:outline-none"
+                />
+              </div>
+              <span className="font-mono text-[11px] font-bold text-slate-300 tabular-nums shrink-0">
+                {bankrollStatus.targetProgressPct}%
+              </span>
+            </div>
+            <div className="h-1 w-full rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-[#22D3EE] to-[#16C784] transition-all duration-300"
+                style={{ width: `${bankrollStatus.targetProgressPct}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Stop Loss (SL) */}
+          <div className="md:col-span-3 rounded-xl border border-slate-800/90 bg-[#050912] px-3 py-2 flex flex-col justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                <ShieldAlert className="w-3.5 h-3.5 text-[#EA3943]" />
+                <span>{copy.stopLossLabel} ($)</span>
+              </span>
+              <span
+                data-testid="bankroll-remaining-sl"
+                className="font-mono text-[11px] font-bold text-rose-300 tabular-nums"
+              >
+                {copy.remainingSlLabel}: $
+                {bankrollStatus.remainingSl !== null ? bankrollStatus.remainingSl.toFixed(2) : '∞'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <span className="absolute left-2.5 top-1/2 -translate-y-1/2 font-mono text-xs font-bold text-[#EA3943]">
+                  $
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  aria-label="Stop Loss"
+                  data-testid="bankroll-sl-input"
+                  value={bankroll.stopLoss}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    onUpdateBankroll({ stopLoss: Number.isFinite(val) && val >= 0 ? val : 0 });
+                  }}
+                  className="w-full min-h-[34px] rounded-lg border border-slate-700/80 bg-[#0B1220] pl-6 pr-2 py-1 font-mono text-sm font-extrabold text-white tabular-nums focus:border-[#EA3943] focus:outline-none"
+                />
+              </div>
+              <span className="font-mono text-[11px] font-bold text-slate-300 tabular-nums shrink-0">
+                {bankrollStatus.slUsedPct}%
+              </span>
+            </div>
+            <div className="h-1 w-full rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-amber-400 to-[#EA3943] transition-all duration-300"
+                style={{ width: `${bankrollStatus.slUsedPct}%` }}
+              />
+            </div>
+          </div>
+
+          {/* AI Dynamic Trade Stake (Min $1) */}
+          <div className="md:col-span-2 rounded-xl border border-indigo-500/30 bg-indigo-950/20 px-3 py-2 flex flex-col justify-between gap-1">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[11px] font-semibold text-indigo-300">{copy.aiStakeLabel}</span>
+              <span className="font-mono text-[10px] font-bold text-slate-400">Min $1</span>
+            </div>
+            <div
+              data-testid="ai-next-stake-value"
+              className="font-mono text-base font-extrabold text-white tabular-nums"
+            >
+              ${nextAiStake.stakeAmount.toFixed(0)}
+              {nextAiStake.mtgStakeAmount > 0 && (
+                <span className="text-[11px] font-semibold text-amber-300 ml-1">
+                  / MTG ${nextAiStake.mtgStakeAmount.toFixed(0)}
+                </span>
+              )}
+            </div>
+            <div className="text-[10px] font-medium text-indigo-200/80 truncate" title={nextAiStake.rationale}>
+              {nextAiStake.tierLabel}
+            </div>
+          </div>
+        </div>
+
+        {/* Auto-Stop Alert Banner (Target Profit Fulfilled / Stop Loss Reached / Balance < $1) */}
+        {bankrollStatus.stopReason !== 'NONE' && (
+          <div
+            data-testid="bankroll-stop-banner"
+            className={`rounded-xl border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
+              bankrollStatus.stopReason === 'TARGET_REACHED'
+                ? 'border-emerald-500/50 bg-emerald-950/35 text-emerald-200'
+                : 'border-rose-500/50 bg-rose-950/35 text-rose-200'
+            }`}
+          >
+            <span className="font-semibold">
+              {bankrollStatus.stopReason === 'TARGET_REACHED'
+                ? copy.targetReachedBanner
+                : bankrollStatus.stopReason === 'STOP_LOSS_HIT'
+                ? copy.stopLossReachedBanner
+                : copy.insufficientBalanceBanner}
+            </span>
+            <button
+              type="button"
+              onClick={onResetBankrollSession}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-600 bg-[#050912] hover:border-white px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>New Session</span>
+            </button>
+          </div>
+        )}
+      </section>
+
       {/* Pair Selector + Live Price Header Strip + Real Candlestick Chart */}
       <div className="rounded-2xl border border-slate-800/90 bg-[#0B1220] p-3 sm:p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -334,8 +561,20 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
                 <div className="text-[11px] font-mono text-slate-300 tabular-nums truncate">
                   Entry {formatUtc6(activeSpotlightSignal.entryTimeSec).slice(11, 16)} UTC+6 ·{' '}
                   {formatSymbolPrice(activeSpotlightSignal.entryPrice, activeSpotlightSignal.symbol)}
+                  {typeof activeSpotlightSignal.stakeAmount === 'number'
+                    ? ` · Stake $${activeSpotlightSignal.stakeAmount}${
+                        activeSpotlightSignal.mtgEnabled && activeSpotlightSignal.mtgStakeAmount
+                          ? ` (MTG $${activeSpotlightSignal.mtgStakeAmount})`
+                          : ''
+                      }`
+                    : ''}
                   {activeSpotlightSignal.candlePattern ? ` · ${activeSpotlightSignal.candlePattern}` : ''}
                 </div>
+                {activeSpotlightSignal.stakeRationale && (
+                  <div className="text-[10px] text-indigo-300 truncate">
+                    {activeSpotlightSignal.stakeRationale}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -476,7 +715,7 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
             </div>
 
             <div className="font-mono text-sm font-extrabold tabular-nums text-right">
-              <span
+              <div
                 className={
                   recentSettledSignal.netPnl > 0
                     ? 'text-[#16C784]'
@@ -487,9 +726,37 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
               >
                 {recentSettledSignal.netPnl >= 0 ? '+' : '-'}$
                 {Math.abs(recentSettledSignal.netPnl).toFixed(2)}
-              </span>
+              </div>
+              {typeof recentSettledSignal.stakeAmount === 'number' && (
+                <div className="text-[10px] font-normal text-slate-400">
+                  Stake ${recentSettledSignal.stakeAmount}
+                </div>
+              )}
             </div>
           </div>
+
+          {recentSettledSignal.finalOutcome === 'LOSS' && recentSettledSignal.lossBreakdown && (
+            <div
+              data-testid="settled-loss-breakdown"
+              className="mt-3 pt-2.5 border-t border-rose-500/25 space-y-1 text-[11px]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-rose-300">{copy.whyLostLabel}:</span>
+                <span className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                  {copy.cooldown15mLabel}
+                </span>
+              </div>
+              <div className="text-slate-200 leading-snug">{recentSettledSignal.lossBreakdown.whyLost}</div>
+              <div className="text-cyan-200/90 leading-snug">
+                <span className="font-semibold text-cyan-300">{copy.whatWouldPreventLabel}: </span>
+                {recentSettledSignal.lossBreakdown.whatWouldPrevent}
+              </div>
+              <div className="text-emerald-300/90 leading-snug">
+                <span className="font-semibold text-emerald-300">{copy.whatToFixLabel}: </span>
+                {recentSettledSignal.lossBreakdown.whatToFix}
+              </div>
+            </div>
+          )}
         </section>
       ) : null}
 
@@ -632,6 +899,7 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
             <AiKnowledgePanel
               knowledge={aiKnowledge}
               syncStatus={aiKnowledgeSync}
+              nowMs={nowMs}
               onSyncNow={onSyncAiKnowledge}
               onImportBackup={onImportAiKnowledge}
             />

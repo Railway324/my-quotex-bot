@@ -6,12 +6,16 @@ import {
   normalizeAiKnowledgeState,
   type PersistentAiKnowledgeState,
 } from '../engine/aiKnowledgeEngine.ts';
+import type { SavedOtcSignal } from '../services/firebaseClient.ts';
+import type { GeminiOtcAnalyst } from './geminiAnalyst.ts';
 
 const STORE_FILE = path.resolve(process.cwd(), 'data', 'ai-knowledge-store.json');
 const BACKUP_FILE = path.resolve(process.cwd(), 'data', 'ai-knowledge-store.bak.json');
 const TEMP_FILE = path.resolve(process.cwd(), 'data', 'ai-knowledge-store.tmp.json');
 
 type StoreMap = Record<string, PersistentAiKnowledgeState>;
+
+let sharedMemoryStore: StoreMap | null = null;
 
 function isValidUid(raw: string): boolean {
   return /^[A-Za-z0-9_-]{6,128}$/.test(raw);
@@ -80,8 +84,30 @@ function persistStoreAtomic(store: StoreMap): boolean {
   }
 }
 
-export function registerAiKnowledgeRoutes(app: Express): void {
+/**
+ * Provides read access to accumulated AI Knowledge across models and sessions
+ * for server-side Knowledge Transfer into upgraded Gemini models.
+ */
+export function getSharedAiKnowledgeSnapshot(uid?: string): PersistentAiKnowledgeState | null {
+  const store = sharedMemoryStore ?? loadStoreSafe();
+  sharedMemoryStore = store;
+  if (uid && isValidUid(uid) && store[uid]) {
+    return normalizeAiKnowledgeState(store[uid]);
+  }
+  const values = Object.values(store);
+  if (values.length === 0) return null;
+  return values.reduce<PersistentAiKnowledgeState>(
+    (acc, cur) => mergeAiKnowledgeStates(acc, cur),
+    normalizeAiKnowledgeState(values[0])
+  );
+}
+
+export function registerAiKnowledgeRoutes(
+  app: Express,
+  options?: { geminiAnalyst?: GeminiOtcAnalyst }
+): void {
   const memoryStore: StoreMap = loadStoreSafe();
+  sharedMemoryStore = memoryStore;
 
   app.get('/api/ai-knowledge/:uid', (req: Request, res: Response) => {
     const uid = String(req.params.uid ?? '').trim();
@@ -119,7 +145,7 @@ export function registerAiKnowledgeRoutes(app: Express): void {
       return;
     }
 
-    // Lossless merge guarantees an older browser tab can NEVER erase newer knowledge on the server
+    // Lossless merge guarantees an older browser tab or model swap can NEVER erase saved knowledge on the server
     const existing = memoryStore[uid];
     const merged = existing
       ? mergeAiKnowledgeStates(existing, incoming)
@@ -137,6 +163,72 @@ export function registerAiKnowledgeRoutes(app: Express): void {
       saved: true,
       state: merged,
       updatedAtMs: merged.updatedAtMs,
+    });
+  });
+
+  // Post-settlement AI diagnosis powered by Gemini 4 Flash + Knowledge Transfer from prior models
+  app.post('/api/ai-knowledge/:uid/diagnose', async (req: Request, res: Response) => {
+    if (!isSameOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const uid = String(req.params.uid ?? '').trim();
+    if (!isValidUid(uid)) {
+      res.status(400).json({ ok: false, error: 'Invalid user identifier.' });
+      return;
+    }
+    const signal = req.body?.signal as SavedOtcSignal | undefined;
+    const bankroll = req.body?.bankroll as Record<string, unknown> | undefined;
+    if (!signal || typeof signal !== 'object' || typeof signal.symbol !== 'string') {
+      res.status(400).json({ ok: false, error: 'Request body must include a valid signal.' });
+      return;
+    }
+    const analyst = options?.geminiAnalyst;
+    if (!analyst) {
+      res.json({
+        ok: true,
+        note: null,
+        whyLost: null,
+        whatWouldPrevent: null,
+        whatToFix: null,
+        modelLabel: 'Gemini 4 Flash',
+        knowledgeTransferredCount: 0,
+      });
+      return;
+    }
+
+    const knowledge = getSharedAiKnowledgeSnapshot(uid);
+    const result = await analyst.diagnoseSavedSignal(signal, knowledge, uid, bankroll ?? null);
+    if (result.note && memoryStore[uid]) {
+      const curStore = memoryStore[uid];
+      const nextLessons = curStore.recentLossLessons.map((lesson) =>
+        lesson.id === signal.id
+          ? {
+              ...lesson,
+              diagnosis: result.whyLost ?? lesson.diagnosis,
+              whatWouldPrevent: result.whatWouldPrevent ?? lesson.whatWouldPrevent,
+              correctiveAction: result.whatToFix ?? lesson.correctiveAction,
+            }
+          : lesson
+      );
+      memoryStore[uid] = {
+        ...curStore,
+        updatedAtMs: Math.max(curStore.updatedAtMs, Date.now()),
+        latestPlanNote: `[Gemini 4 Flash] ${result.note}`,
+        recentLossLessons: nextLessons,
+      };
+      persistStoreAtomic(memoryStore);
+    }
+
+    res.json({
+      ok: true,
+      note: result.note,
+      whyLost: result.whyLost,
+      whatWouldPrevent: result.whatWouldPrevent,
+      whatToFix: result.whatToFix,
+      modelId: result.modelId,
+      modelLabel: result.modelLabel,
+      knowledgeTransferredCount: result.knowledgeTransferredCount,
     });
   });
 }

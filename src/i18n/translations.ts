@@ -93,6 +93,21 @@ export interface AppCopy {
   quoteTitle: string;
   bestMarketLabel: string;
   bestStreakLabel: string;
+  balanceLabel: string;
+  addFundsLabel: string;
+  targetProfitLabel: string;
+  remainingTargetLabel: string;
+  stopLossLabel: string;
+  remainingSlLabel: string;
+  aiStakeLabel: string;
+  sessionPnlLabel: string;
+  targetReachedBanner: string;
+  stopLossReachedBanner: string;
+  insufficientBalanceBanner: string;
+  whyLostLabel: string;
+  whatWouldPreventLabel: string;
+  whatToFixLabel: string;
+  cooldown15mLabel: string;
 }
 
 const EN_COPY: AppCopy = {
@@ -188,6 +203,21 @@ const EN_COPY: AppCopy = {
   quoteTitle: 'Trade with Discipline, Powered by Live Data',
   bestMarketLabel: 'Best Pair',
   bestStreakLabel: 'Best Streak',
+  balanceLabel: 'Balance',
+  addFundsLabel: '+ Add',
+  targetProfitLabel: 'Target (TP)',
+  remainingTargetLabel: 'Left TP',
+  stopLossLabel: 'Stop Loss (SL)',
+  remainingSlLabel: 'SL Safe',
+  aiStakeLabel: 'AI Stake',
+  sessionPnlLabel: 'Session',
+  targetReachedBanner: 'Target Profit completed! Auto signals stopped to lock your profit.',
+  stopLossReachedBanner: 'Stop Loss limit reached! Auto signals stopped to protect capital.',
+  insufficientBalanceBanner: 'Balance below $1.00 minimum per signal. Add funds to continue.',
+  whyLostLabel: 'Why Lost',
+  whatWouldPreventLabel: 'Preventable By',
+  whatToFixLabel: 'What To Fix',
+  cooldown15mLabel: '15m Cooldown',
 };
 
 const BN_COPY: AppCopy = {
@@ -283,6 +313,21 @@ const BN_COPY: AppCopy = {
   quoteTitle: 'আত্মবিশ্বাস ও রিয়েল চার্ট ডেটা দিয়ে স্মার্ট ট্রেড করুন',
   bestMarketLabel: 'সেরা মার্কেট',
   bestStreakLabel: 'সর্বোচ্চ স্ট্রিক',
+  balanceLabel: 'ব্যালেন্স',
+  addFundsLabel: '+ যোগ',
+  targetProfitLabel: 'টার্গেট (TP)',
+  remainingTargetLabel: 'বাকি টার্গেট',
+  stopLossLabel: 'লস টার্গেট (SL)',
+  remainingSlLabel: 'SL বাকি',
+  aiStakeLabel: 'AI স্টেক',
+  sessionPnlLabel: 'সেশন',
+  targetReachedBanner: 'টার্গেট প্রফিট পূরণ হয়েছে! প্রফিট সুরক্ষিত রাখতে সিগন্যাল অটো বন্ধ করা হয়েছে।',
+  stopLossReachedBanner: 'স্টপ লস (SL) সীমা পূর্ণ হয়েছে! মূলধন বাঁচাতে সিগন্যাল অটো বন্ধ করা হয়েছে।',
+  insufficientBalanceBanner: 'প্রতি সিগন্যালে ন্যূনতম $1.00 প্রয়োজন। ব্যালেন্স যোগ করুন।',
+  whyLostLabel: 'কেন লস হলো',
+  whatWouldPreventLabel: 'কী করলে লস হতো না',
+  whatToFixLabel: 'কী ফিক্স করতে হবে',
+  cooldown15mLabel: '১৫মি কুলডাউন',
 };
 
 export function getAppCopy(lang: AppLanguage): AppCopy {

@@ -4,7 +4,8 @@ import { createServer } from 'http';
 import path from 'path';
 import type { Timeframe } from './src/engine/types.ts';
 import { registerPyQuotexBridge } from './src/server/pyquotexBridge.ts';
-import { registerAiKnowledgeRoutes } from './src/server/aiKnowledgeRoutes.ts';
+import { getSharedAiKnowledgeSnapshot, registerAiKnowledgeRoutes } from './src/server/aiKnowledgeRoutes.ts';
+import { GeminiOtcAnalyst } from './src/server/geminiAnalyst.ts';
 import { SniperService } from './src/server/sniperService.ts';
 
 const PORT = 3000;
@@ -15,9 +16,10 @@ async function startServer() {
   const httpServer = createServer(app);
   app.use(express.json({ limit: '1mb' }));
 
-  const sniper = new SniperService();
+  const geminiAnalyst = new GeminiOtcAnalyst((uid?: string) => getSharedAiKnowledgeSnapshot(uid));
+  const sniper = new SniperService(geminiAnalyst);
   registerPyQuotexBridge(app, httpServer);
-  registerAiKnowledgeRoutes(app);
+  registerAiKnowledgeRoutes(app, { geminiAnalyst });
 
   app.get('/api/state', (_req, res) => {
     res.json(sniper.getSnapshot());

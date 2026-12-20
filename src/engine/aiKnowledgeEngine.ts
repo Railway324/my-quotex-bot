@@ -7,6 +7,7 @@ import type { SavedOtcSignal } from '../services/firebaseClient.ts';
 import type { OtcSnrZone, OtcVolatilityRegime } from './otcCandlePatterns.ts';
 
 export const AI_KNOWLEDGE_SCHEMA_VERSION = 2;
+export const WEAK_TRAP_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes cooldown for Weak / Avoided traps & losing markets
 const MAX_PROCESSED_IDS = 1000;
 const MAX_LOSS_LESSONS = 100;
 const MAX_RECENT_EVENTS = 40;
@@ -39,7 +40,9 @@ export interface LossLessonEntry {
   mode?: string;
   reasonCode: string;
   diagnosis: string;
+  whatWouldPrevent?: string;
   correctiveAction: string;
+  fixChecklist?: string[];
   timestampMs: number;
 }
 
@@ -70,6 +73,9 @@ export interface SymbolKnowledgeProfile {
   winRate: number;
   bestSetup: string | null;
   avoidSetups: string[];
+  avoidSetupsExpiry?: Record<string, number>;
+  marketCooldownUntilMs?: number;
+  lastLossAtMs?: number;
   weakHoursUtc6: number[];
   bestHoursUtc6?: number[];
   bestZone: string | null;
@@ -77,6 +83,22 @@ export interface SymbolKnowledgeProfile {
   maxWinStreak?: number;
   maxLossStreak?: number;
   recentOutcomes?: Array<'W' | 'L' | 'D'>;
+  lastUpdatedAtMs: number;
+}
+
+export interface MoneyManagementTierStat {
+  wins: number;
+  losses: number;
+  netPnl: number;
+}
+
+export interface MoneyManagementMemory {
+  optimalRiskPct: number;
+  targetHitsCount: number;
+  stopLossHitsCount: number;
+  bestCompoundingTier: 'BASE_MIN' | 'SCALED_MEDIUM' | 'CONVICTION_HIGH';
+  stakeTierStats: Record<'BASE_MIN' | 'SCALED_MEDIUM' | 'CONVICTION_HIGH', MoneyManagementTierStat>;
+  growthRuleNote: string;
   lastUpdatedAtMs: number;
 }
 
@@ -108,6 +130,7 @@ export interface PersistentAiKnowledgeState {
   recentEvents: LearnedTradeEvent[];
   learnedRules: string[];
   latestPlanNote: string;
+  moneyManagement?: MoneyManagementMemory;
 }
 
 export interface AiKnowledgeBackupEnvelope {
@@ -126,10 +149,27 @@ export interface AiKnowledgeSyncStatus {
   error: string | null;
 }
 
+export function createInitialMoneyManagementMemory(nowMs = Date.now()): MoneyManagementMemory {
+  return {
+    optimalRiskPct: 3.5,
+    targetHitsCount: 0,
+    stopLossHitsCount: 0,
+    bestCompoundingTier: 'BASE_MIN',
+    stakeTierStats: {
+      BASE_MIN: { wins: 0, losses: 0, netPnl: 0 },
+      SCALED_MEDIUM: { wins: 0, losses: 0, netPnl: 0 },
+      CONVICTION_HIGH: { wins: 0, losses: 0, netPnl: 0 },
+    },
+    growthRuleNote: 'Start with $1 survival base; scale stake steadily on win streaks while protecting SL.',
+    lastUpdatedAtMs: nowMs,
+  };
+}
+
 export function createInitialAiKnowledgeState(): PersistentAiKnowledgeState {
+  const nowMs = Date.now();
   return {
     version: AI_KNOWLEDGE_SCHEMA_VERSION,
-    updatedAtMs: Date.now(),
+    updatedAtMs: nowMs,
     totalVerified: 0,
     wins: 0,
     losses: 0,
@@ -155,6 +195,7 @@ export function createInitialAiKnowledgeState(): PersistentAiKnowledgeState {
     recentEvents: [],
     learnedRules: [...BASELINE_LEARNED_RULES],
     latestPlanNote: 'Observing live entries to build protected, adaptive win-rate optimization.',
+    moneyManagement: createInitialMoneyManagementMemory(nowMs),
   };
 }
 
@@ -247,6 +288,12 @@ export function normalizeAiKnowledgeState(raw: unknown): PersistentAiKnowledgeSt
       const sw = safeInt(p.wins);
       const sl = safeInt(p.losses);
       const resolved = sw + sl;
+      const avoidExpiry: Record<string, number> = {};
+      if (p.avoidSetupsExpiry && typeof p.avoidSetupsExpiry === 'object') {
+        for (const [k, v] of Object.entries(p.avoidSetupsExpiry)) {
+          if (k && typeof v === 'number' && Number.isFinite(v)) avoidExpiry[k] = v;
+        }
+      }
       symbolProfiles[sym] = {
         symbol: typeof p.symbol === 'string' && p.symbol ? p.symbol : sym,
         marketName: typeof p.marketName === 'string' && p.marketName ? p.marketName : sym,
@@ -260,6 +307,13 @@ export function normalizeAiKnowledgeState(raw: unknown): PersistentAiKnowledgeSt
         avoidSetups: Array.isArray(p.avoidSetups)
           ? p.avoidSetups.filter((x): x is string => typeof x === 'string').slice(0, 12)
           : [],
+        ...(Object.keys(avoidExpiry).length > 0 ? { avoidSetupsExpiry: avoidExpiry } : {}),
+        ...(typeof p.marketCooldownUntilMs === 'number' && Number.isFinite(p.marketCooldownUntilMs)
+          ? { marketCooldownUntilMs: p.marketCooldownUntilMs }
+          : {}),
+        ...(typeof p.lastLossAtMs === 'number' && Number.isFinite(p.lastLossAtMs)
+          ? { lastLossAtMs: p.lastLossAtMs }
+          : {}),
         weakHoursUtc6: Array.isArray(p.weakHoursUtc6)
           ? p.weakHoursUtc6.filter((x): x is number => typeof x === 'number' && x >= 0 && x <= 23).slice(0, 12)
           : [],
@@ -298,6 +352,45 @@ export function normalizeAiKnowledgeState(raw: unknown): PersistentAiKnowledgeSt
       ? r.learnedRules.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 10)
       : [...BASELINE_LEARNED_RULES];
 
+  const baseMm = createInitialMoneyManagementMemory(nowMs);
+  const rawMm = r.moneyManagement as Partial<MoneyManagementMemory> | undefined;
+  const moneyManagement: MoneyManagementMemory = rawMm && typeof rawMm === 'object'
+    ? {
+        optimalRiskPct:
+          typeof rawMm.optimalRiskPct === 'number' && Number.isFinite(rawMm.optimalRiskPct)
+            ? Math.max(2, Math.min(6, Number(rawMm.optimalRiskPct.toFixed(1))))
+            : baseMm.optimalRiskPct,
+        targetHitsCount: safeInt(rawMm.targetHitsCount),
+        stopLossHitsCount: safeInt(rawMm.stopLossHitsCount),
+        bestCompoundingTier:
+          rawMm.bestCompoundingTier === 'SCALED_MEDIUM' || rawMm.bestCompoundingTier === 'CONVICTION_HIGH'
+            ? rawMm.bestCompoundingTier
+            : 'BASE_MIN',
+        stakeTierStats: {
+          BASE_MIN: {
+            wins: safeInt(rawMm.stakeTierStats?.BASE_MIN?.wins),
+            losses: safeInt(rawMm.stakeTierStats?.BASE_MIN?.losses),
+            netPnl: Number(safeNum(rawMm.stakeTierStats?.BASE_MIN?.netPnl, 0).toFixed(2)),
+          },
+          SCALED_MEDIUM: {
+            wins: safeInt(rawMm.stakeTierStats?.SCALED_MEDIUM?.wins),
+            losses: safeInt(rawMm.stakeTierStats?.SCALED_MEDIUM?.losses),
+            netPnl: Number(safeNum(rawMm.stakeTierStats?.SCALED_MEDIUM?.netPnl, 0).toFixed(2)),
+          },
+          CONVICTION_HIGH: {
+            wins: safeInt(rawMm.stakeTierStats?.CONVICTION_HIGH?.wins),
+            losses: safeInt(rawMm.stakeTierStats?.CONVICTION_HIGH?.losses),
+            netPnl: Number(safeNum(rawMm.stakeTierStats?.CONVICTION_HIGH?.netPnl, 0).toFixed(2)),
+          },
+        },
+        growthRuleNote:
+          typeof rawMm.growthRuleNote === 'string' && rawMm.growthRuleNote.trim()
+            ? rawMm.growthRuleNote
+            : baseMm.growthRuleNote,
+        lastUpdatedAtMs: safeNum(rawMm.lastUpdatedAtMs, nowMs),
+      }
+    : baseMm;
+
   return {
     version: AI_KNOWLEDGE_SCHEMA_VERSION,
     updatedAtMs: nowMs,
@@ -329,6 +422,7 @@ export function normalizeAiKnowledgeState(raw: unknown): PersistentAiKnowledgeSt
       typeof r.latestPlanNote === 'string' && r.latestPlanNote.trim()
         ? r.latestPlanNote
         : 'Observing live entries to build protected, adaptive win-rate optimization.',
+    moneyManagement,
   };
 }
 
@@ -529,6 +623,12 @@ export function mergeAiKnowledgeStates(
     const wins = Math.max(pa.wins, pb.wins);
     const losses = Math.max(pa.losses, pb.losses);
     const resolved = wins + losses;
+    const mergedExpiry: Record<string, number> = {
+      ...(pa.avoidSetupsExpiry ?? {}),
+      ...(pb.avoidSetupsExpiry ?? {}),
+    };
+    const maxCooldown = Math.max(pa.marketCooldownUntilMs ?? 0, pb.marketCooldownUntilMs ?? 0);
+    const maxLossTs = Math.max(pa.lastLossAtMs ?? 0, pb.lastLossAtMs ?? 0);
     symbolProfiles[sym] = {
       symbol: newer.symbol,
       marketName: newer.marketName,
@@ -540,6 +640,9 @@ export function mergeAiKnowledgeStates(
       winRate: resolved > 0 ? Math.round((wins / resolved) * 100) : 0,
       bestSetup: newer.bestSetup ?? (newer === pa ? pb.bestSetup : pa.bestSetup),
       avoidSetups: [...new Set([...pa.avoidSetups, ...pb.avoidSetups])].slice(0, 12),
+      ...(Object.keys(mergedExpiry).length > 0 ? { avoidSetupsExpiry: mergedExpiry } : {}),
+      ...(maxCooldown > 0 ? { marketCooldownUntilMs: maxCooldown } : {}),
+      ...(maxLossTs > 0 ? { lastLossAtMs: maxLossTs } : {}),
       weakHoursUtc6: [...new Set([...pa.weakHoursUtc6, ...pb.weakHoursUtc6])].slice(0, 12),
       bestHoursUtc6: [...new Set([...(pa.bestHoursUtc6 ?? []), ...(pb.bestHoursUtc6 ?? [])])].slice(0, 12),
       bestZone: newer.bestZone ?? (newer === pa ? pb.bestZone : pa.bestZone),
@@ -572,6 +675,35 @@ export function mergeAiKnowledgeStates(
   const totalVerified = Math.max(primary.totalVerified, wins + losses);
   const directWins = Math.max(a.directWins, b.directWins);
   const mtgWins = Math.max(a.mtgWins, b.mtgWins);
+
+  const mmA = a.moneyManagement ?? createInitialMoneyManagementMemory();
+  const mmB = b.moneyManagement ?? createInitialMoneyManagementMemory();
+  const newerMm = mmB.lastUpdatedAtMs >= mmA.lastUpdatedAtMs ? mmB : mmA;
+  const mergedMm: MoneyManagementMemory = {
+    optimalRiskPct: newerMm.optimalRiskPct,
+    targetHitsCount: Math.max(mmA.targetHitsCount, mmB.targetHitsCount),
+    stopLossHitsCount: Math.max(mmA.stopLossHitsCount, mmB.stopLossHitsCount),
+    bestCompoundingTier: newerMm.bestCompoundingTier,
+    stakeTierStats: {
+      BASE_MIN: {
+        wins: Math.max(mmA.stakeTierStats.BASE_MIN.wins, mmB.stakeTierStats.BASE_MIN.wins),
+        losses: Math.max(mmA.stakeTierStats.BASE_MIN.losses, mmB.stakeTierStats.BASE_MIN.losses),
+        netPnl: newerMm.stakeTierStats.BASE_MIN.netPnl,
+      },
+      SCALED_MEDIUM: {
+        wins: Math.max(mmA.stakeTierStats.SCALED_MEDIUM.wins, mmB.stakeTierStats.SCALED_MEDIUM.wins),
+        losses: Math.max(mmA.stakeTierStats.SCALED_MEDIUM.losses, mmB.stakeTierStats.SCALED_MEDIUM.losses),
+        netPnl: newerMm.stakeTierStats.SCALED_MEDIUM.netPnl,
+      },
+      CONVICTION_HIGH: {
+        wins: Math.max(mmA.stakeTierStats.CONVICTION_HIGH.wins, mmB.stakeTierStats.CONVICTION_HIGH.wins),
+        losses: Math.max(mmA.stakeTierStats.CONVICTION_HIGH.losses, mmB.stakeTierStats.CONVICTION_HIGH.losses),
+        netPnl: newerMm.stakeTierStats.CONVICTION_HIGH.netPnl,
+      },
+    },
+    growthRuleNote: newerMm.growthRuleNote,
+    lastUpdatedAtMs: Math.max(mmA.lastUpdatedAtMs, mmB.lastUpdatedAtMs),
+  };
 
   return {
     version: AI_KNOWLEDGE_SCHEMA_VERSION,
@@ -607,18 +739,25 @@ export function mergeAiKnowledgeStates(
       fallbackRules: primary.learnedRules,
     }),
     latestPlanNote: primary.latestPlanNote,
+    moneyManagement: mergedMm,
   };
 }
 
-function diagnoseLossCause(signal: SavedOtcSignal): {
+export interface DetailedLossDiagnosis {
   reasonCode: string;
   diagnosis: string;
+  whatWouldPrevent: string;
   correctiveAction: string;
-} {
+  fixChecklist: string[];
+}
+
+export function diagnoseLossCauseDetailed(signal: SavedOtcSignal): DetailedLossDiagnosis {
   const trend = (signal.trendContext ?? signal.trendLabel ?? 'RANGING').toUpperCase();
   const snr = (signal.snrZone ?? 'MID_RANGE').toUpperCase();
   const setup = signal.setupType ?? 'SETUP';
   const vol = (signal.volatilityRegime ?? 'HEALTHY').toUpperCase();
+  const conf = Math.round(safeNum(signal.confidence, 70));
+  const stake = typeof signal.stakeAmount === 'number' && signal.stakeAmount >= 1 ? signal.stakeAmount : 1;
 
   const counterTrend =
     (signal.direction === 'CALL' && trend.includes('BEARISH')) ||
@@ -627,36 +766,70 @@ function diagnoseLossCause(signal: SavedOtcSignal): {
   if (counterTrend && snr === 'MID_RANGE') {
     return {
       reasonCode: 'COUNTER_TREND_MIDRANGE',
-      diagnosis: `${signal.marketName} ${signal.direction} entered against ${trend} inside MID_RANGE.`,
-      correctiveAction: `Avoid ${setup} counter-trend entries unless anchored at outer S/R zone.`,
+      diagnosis: `${signal.marketName} ${signal.direction} entered against ${trend} trend inside MID_RANGE chop.`,
+      whatWouldPrevent: `Only take ${signal.direction} when price reaches major Support/Resistance or aligns with ${trend} direction.`,
+      correctiveAction: `Avoid ${setup} counter-trend mid-range entries & enforce 15m market cooldown.`,
+      fixChecklist: [
+        `15m cooldown applied on ${signal.marketName}`,
+        `Require MTF trend alignment instead of fading ${trend}`,
+        stake > 1 ? `Drop next stake from $${stake} back to $1 recovery base` : 'Hold $1 protective base stake until next win',
+      ],
     };
   }
   if (snr === 'MID_RANGE') {
     return {
       reasonCode: 'MID_RANGE_CHOP',
-      diagnosis: `${signal.marketName} (${setup}) failed in dead MID_RANGE between S/R levels.`,
-      correctiveAction: 'Require Support/Resistance or Demand/Supply zone confluence before entry.',
+      diagnosis: `${signal.marketName} (${setup}) stalled inside dead MID_RANGE between key S/R levels.`,
+      whatWouldPrevent: `Wait until candle touches outer Support/Resistance or clean Demand/Supply rejection (${conf}% conf wasn't anchored).`,
+      correctiveAction: `Filter out MID_RANGE setups without strong S/R confluence & pause pair 15m.`,
+      fixChecklist: [
+        `15m cooldown applied on ${signal.marketName}`,
+        'Block MID_RANGE chop without S/R or FVG confirmation',
+        'Reset stake sizing to Drawdown Guard ($1 minimum)',
+      ],
     };
   }
   if (vol === 'HIGH') {
     return {
       reasonCode: 'VOLATILE_SPIKE_TRAP',
-      diagnosis: `${signal.marketName} experienced elevated volatility snap-back against ${signal.direction}.`,
-      correctiveAction: `Tighten volatility cap and boost confirmation requirement on ${signal.marketName}.`,
+      diagnosis: `${signal.marketName} suffered sharp spike/wick reversal under HIGH volatility against ${signal.direction}.`,
+      whatWouldPrevent: 'Skip elevated-volatility candles with long opposing wicks until volatility normalizes.',
+      correctiveAction: `Tighten volatility cap on ${signal.marketName} & hold 15m cooldown.`,
+      fixChecklist: [
+        `15m cooldown applied on ${signal.marketName}`,
+        'Block HIGH-volatility spike candles',
+        'Reduce next risk % to protect Stop Loss headroom',
+      ],
     };
   }
   if (snr === 'AT_SUPPORT' || snr === 'AT_RESISTANCE') {
     return {
       reasonCode: 'SNR_BREAKTHROUGH',
-      diagnosis: `${signal.marketName} level at ${snr} failed to hold (${setup}).`,
-      correctiveAction: `Wait for stronger candle close confirmation at ${snr} on ${signal.marketName}.`,
+      diagnosis: `${signal.marketName} level at ${snr.replace(/_/g, ' ')} broke through instead of bouncing (${setup}).`,
+      whatWouldPrevent: `Wait for confirmed rejection candle close away from ${snr.replace(/_/g, ' ')} with no squeeze.`,
+      correctiveAction: `Require decisive wick+body close confirmation at ${snr.replace(/_/g, ' ')} on ${signal.marketName}.`,
+      fixChecklist: [
+        `15m cooldown applied on ${signal.marketName}`,
+        `Require clean close away from ${snr.replace(/_/g, ' ')}`,
+        'Protect capital with $1 base stake on next entry',
+      ],
     };
   }
   return {
     reasonCode: 'SETUP_UNDERPERFORMED',
-    diagnosis: `${signal.marketName} ${signal.direction} via ${setup} missed direction in ${trend}.`,
-    correctiveAction: `Lower weight for ${setup} in ${snr} + ${trend} until win rate recovers.`,
+    diagnosis: `${signal.marketName} ${signal.direction} via ${setup} failed to follow through in ${trend} (${conf}% conf).`,
+    whatWouldPrevent: 'Require stronger 4-candle pattern + buyer/seller pressure confirmation before locking entry.',
+    correctiveAction: `Lower weight for ${setup} in ${snr.replace(/_/g, ' ')} + ${trend} for 15m & protect next stake.`,
+    fixChecklist: [
+      `15m cooldown applied on ${signal.marketName}`,
+      `Temporarily down-weight ${setup} under ${trend}`,
+      'Step down risk to Drawdown Guard ($1 minimum)',
+    ],
   };
+}
+
+function diagnoseLossCause(signal: SavedOtcSignal): DetailedLossDiagnosis {
+  return diagnoseLossCauseDetailed(signal);
 }
 
 /**
@@ -763,6 +936,9 @@ export function learnFromSettledSignal(
 
   let nextBestSetup = prevSym.bestSetup;
   const nextAvoidSetups = new Set(prevSym.avoidSetups);
+  const nextAvoidSetupsExpiry: Record<string, number> = { ...(prevSym.avoidSetupsExpiry ?? {}) };
+  let nextMarketCooldownUntilMs = prevSym.marketCooldownUntilMs;
+  let nextLastLossAtMs = prevSym.lastLossAtMs;
   const nextWeakHours = new Set(prevSym.weakHoursUtc6);
   const nextBestHours = new Set(prevSym.bestHoursUtc6 ?? []);
   let nextBestZone = prevSym.bestZone;
@@ -771,12 +947,22 @@ export function learnFromSettledSignal(
   let latestPlanNote = currentState.latestPlanNote;
   let eventNote = '';
 
+  // Clean up expired setups (>15m) from avoidSetups before writing
+  for (const s of [...nextAvoidSetups]) {
+    const exp = nextAvoidSetupsExpiry[s];
+    if (typeof exp === 'number' && nowMs >= exp) {
+      nextAvoidSetups.delete(s);
+      delete nextAvoidSetupsExpiry[s];
+    }
+  }
+
   if (outcomeKind === 'WIN') {
     nextBestSetup = setupType;
     nextBestZone = snrZone;
-    // Remove from avoid list only once the setup proves itself again
+    nextMarketCooldownUntilMs = undefined;
     if (nextSetupStats[setupType].winRate >= 50) {
       nextAvoidSetups.delete(setupType);
+      delete nextAvoidSetupsExpiry[setupType];
     }
     if (nextHourStats[hourKey].wins + nextHourStats[hourKey].losses >= 3 && nextHourStats[hourKey].winRate >= 68) {
       nextBestHours.add(hourUtc6);
@@ -787,8 +973,11 @@ export function learnFromSettledSignal(
   } else if (outcomeKind === 'LOSS') {
     const diag = diagnoseLossCause(signal);
     const setupStat = nextSetupStats[setupType];
+    nextLastLossAtMs = nowMs;
+    nextMarketCooldownUntilMs = nowMs + WEAK_TRAP_EXPIRY_MS;
     if (setupStat.losses >= 2 && setupStat.winRate < 45) {
       nextAvoidSetups.add(setupType);
+      nextAvoidSetupsExpiry[setupType] = nowMs + WEAK_TRAP_EXPIRY_MS;
     }
     if (symResolved >= 3 && symWinRate < 45 && !nextWeakHours.has(hourUtc6)) {
       nextWeakHours.add(hourUtc6);
@@ -807,7 +996,9 @@ export function learnFromSettledSignal(
       mode: modeKey,
       reasonCode: diag.reasonCode,
       diagnosis: diag.diagnosis,
+      whatWouldPrevent: diag.whatWouldPrevent,
       correctiveAction: diag.correctiveAction,
+      fixChecklist: diag.fixChecklist,
       timestampMs: nowMs,
     });
     latestPlanNote = `Loss diagnosed (${diag.reasonCode}): ${diag.correctiveAction}`;
@@ -829,6 +1020,9 @@ export function learnFromSettledSignal(
       winRate: symWinRate,
       bestSetup: nextBestSetup,
       avoidSetups: [...nextAvoidSetups].slice(0, 12),
+      ...(Object.keys(nextAvoidSetupsExpiry).length > 0 ? { avoidSetupsExpiry: nextAvoidSetupsExpiry } : {}),
+      ...(nextMarketCooldownUntilMs ? { marketCooldownUntilMs: nextMarketCooldownUntilMs } : {}),
+      ...(nextLastLossAtMs ? { lastLossAtMs: nextLastLossAtMs } : {}),
       weakHoursUtc6: [...nextWeakHours].slice(0, 12),
       bestHoursUtc6: [...nextBestHours].slice(0, 12),
       bestZone: nextBestZone,
@@ -854,6 +1048,45 @@ export function learnFromSettledSignal(
   else if (outcomeKind === 'LOSS') nextStreak = nextStreak < 0 ? nextStreak - 1 : -1;
   const maxWinStreak = Math.max(currentState.maxWinStreak, nextStreak > 0 ? nextStreak : 0);
   const maxLossStreak = Math.max(currentState.maxLossStreak, nextStreak < 0 ? Math.abs(nextStreak) : 0);
+
+  // Money management & account growth learning
+  const prevMm = currentState.moneyManagement ?? createInitialMoneyManagementMemory(nowMs);
+  const tierKey: 'BASE_MIN' | 'SCALED_MEDIUM' | 'CONVICTION_HIGH' =
+    signal.stakeTier === 'SCALED_MEDIUM' || signal.stakeTier === 'CONVICTION_HIGH'
+      ? signal.stakeTier
+      : 'BASE_MIN';
+  const prevTier = prevMm.stakeTierStats[tierKey];
+  const nextTierStats = {
+    ...prevMm.stakeTierStats,
+    [tierKey]: {
+      wins: prevTier.wins + (outcomeKind === 'WIN' ? 1 : 0),
+      losses: prevTier.losses + (outcomeKind === 'LOSS' ? 1 : 0),
+      netPnl: Number((prevTier.netPnl + safeNum(signal.netPnl, 0)).toFixed(2)),
+    },
+  };
+  let nextOptimalRiskPct = prevMm.optimalRiskPct;
+  if (outcomeKind === 'WIN' && nextStreak >= 2 && overallWinRate >= 62) {
+    nextOptimalRiskPct = Math.min(5.0, Number((prevMm.optimalRiskPct + 0.2).toFixed(1)));
+  } else if (outcomeKind === 'LOSS') {
+    nextOptimalRiskPct = Math.max(2.0, Number((prevMm.optimalRiskPct - 0.3).toFixed(1)));
+  }
+  const bestCompoundingTier = (['BASE_MIN', 'SCALED_MEDIUM', 'CONVICTION_HIGH'] as const).reduce(
+    (best, cur) => (nextTierStats[cur].netPnl > nextTierStats[best].netPnl ? cur : best),
+    prevMm.bestCompoundingTier
+  );
+  const nextMm: MoneyManagementMemory = {
+    ...prevMm,
+    optimalRiskPct: nextOptimalRiskPct,
+    bestCompoundingTier,
+    stakeTierStats: nextTierStats,
+    growthRuleNote:
+      outcomeKind === 'LOSS'
+        ? `Drawdown protection active: ${nextOptimalRiskPct.toFixed(1)}% risk · 15m loss-market cooldown`
+        : nextStreak >= 2
+        ? `Compounding streak (+${nextStreak}W): ${nextOptimalRiskPct.toFixed(1)}% optimal risk via ${bestCompoundingTier}`
+        : `Steady account growth at ${nextOptimalRiskPct.toFixed(1)}% risk ($1 minimum floor)`,
+    lastUpdatedAtMs: nowMs,
+  };
 
   const eventOutcome: LearnedTradeEvent['outcome'] =
     signal.finalOutcome === 'DIRECT_WIN' ||
@@ -918,6 +1151,42 @@ export function learnFromSettledSignal(
     recentEvents: nextRecentEvents,
     learnedRules: nextRules,
     latestPlanNote,
+    moneyManagement: nextMm,
+  };
+}
+
+export function recordBankrollSessionOutcomeToKnowledge(
+  rawState: PersistentAiKnowledgeState,
+  event: 'TARGET_REACHED' | 'STOP_LOSS_HIT',
+  sessionPnl: number,
+  nowMs = Date.now()
+): PersistentAiKnowledgeState {
+  const state = normalizeAiKnowledgeState(rawState);
+  const mm = state.moneyManagement ?? createInitialMoneyManagementMemory(nowMs);
+  const nextMm: MoneyManagementMemory =
+    event === 'TARGET_REACHED'
+      ? {
+          ...mm,
+          targetHitsCount: mm.targetHitsCount + 1,
+          optimalRiskPct: Math.min(5.0, Number((mm.optimalRiskPct + 0.1).toFixed(1))),
+          growthRuleNote: `Target completed (+$${Math.max(0, sessionPnl).toFixed(2)}) — disciplined compounding verified.`,
+          lastUpdatedAtMs: nowMs,
+        }
+      : {
+          ...mm,
+          stopLossHitsCount: mm.stopLossHitsCount + 1,
+          optimalRiskPct: Math.max(2.0, Number((mm.optimalRiskPct - 0.4).toFixed(1))),
+          growthRuleNote: `Stop Loss preserved capital ($${Math.abs(sessionPnl).toFixed(2)}) — tightened stake risk to ${Math.max(
+            2.0,
+            Number((mm.optimalRiskPct - 0.4).toFixed(1))
+          ).toFixed(1)}%.`,
+          lastUpdatedAtMs: nowMs,
+        };
+  return {
+    ...state,
+    updatedAtMs: Math.max(state.updatedAtMs, nowMs),
+    latestPlanNote: nextMm.growthRuleNote,
+    moneyManagement: nextMm,
   };
 }
 
@@ -984,6 +1253,9 @@ export interface KnowledgeRankedStat {
   mtgWins: number;
   total: number;
   winRate: number;
+  lastUpdatedAtMs?: number;
+  cooldownMsLeft?: number;
+  cooldownLabel?: string;
 }
 
 export interface AiKnowledgeInsights {
@@ -995,6 +1267,13 @@ export interface AiKnowledgeInsights {
   avoidHoursUtc6: KnowledgeRankedStat[];
   confidenceCalibration: KnowledgeRankedStat[];
   topLossReason: { code: string; label: string; count: number } | null;
+}
+
+function formatCooldownLeft(ms: number): string {
+  const sec = Math.max(1, Math.ceil(ms / 1000));
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  return min > 0 ? `${min}m ${String(remSec).padStart(2, '0')}s left` : `${remSec}s left`;
 }
 
 function rankBuckets(
@@ -1013,26 +1292,45 @@ function rankBuckets(
         mtgWins: b.mtgWins ?? 0,
         total,
         winRate: total > 0 ? Math.round((b.wins / total) * 100) : 0,
+        lastUpdatedAtMs: b.lastUpdatedAtMs,
       };
     })
     .filter((item) => item.total > 0);
 }
 
-export function getAiKnowledgeInsights(rawState: PersistentAiKnowledgeState): AiKnowledgeInsights {
+export function getAiKnowledgeInsights(
+  rawState: PersistentAiKnowledgeState,
+  nowMs = Date.now()
+): AiKnowledgeInsights {
   const state = normalizeAiKnowledgeState(rawState);
   const setupRanked = rankBuckets(state.setupStats, (k) => k.replace(/_/g, ' '));
   const topSetups = [...setupRanked]
     .filter((x) => x.winRate >= 55)
     .sort((a, b) => b.winRate - a.winRate || b.total - a.total)
     .slice(0, 4);
+
+  // Weak / Avoided setups only remain active for WEAK_TRAP_EXPIRY_MS (15 minutes)
   const weakSetups = [...setupRanked]
-    .filter((x) => x.winRate < 50 && x.total >= 2)
+    .map((x) => {
+      const expiresAt = (x.lastUpdatedAtMs ?? 0) + WEAK_TRAP_EXPIRY_MS;
+      const msLeft = Math.max(0, expiresAt - nowMs);
+      return {
+        ...x,
+        cooldownMsLeft: msLeft,
+        cooldownLabel: msLeft > 0 ? formatCooldownLeft(msLeft) : undefined,
+      };
+    })
+    .filter((x) => x.winRate < 50 && x.total >= 2 && (x.cooldownMsLeft ?? 0) > 0)
     .sort((a, b) => a.winRate - b.winRate || b.total - a.total)
     .slice(0, 4);
 
   const pairRanked: KnowledgeRankedStat[] = Object.values(state.symbolProfiles)
     .map((p) => {
       const total = p.wins + p.losses;
+      const cooldownUntil =
+        p.marketCooldownUntilMs ??
+        (p.lastLossAtMs ? p.lastLossAtMs + WEAK_TRAP_EXPIRY_MS : p.lastUpdatedAtMs + WEAK_TRAP_EXPIRY_MS);
+      const cooldownMsLeft = Math.max(0, cooldownUntil - nowMs);
       return {
         key: p.symbol,
         label: p.marketName,
@@ -1042,6 +1340,9 @@ export function getAiKnowledgeInsights(rawState: PersistentAiKnowledgeState): Ai
         mtgWins: p.mtgWins ?? 0,
         total,
         winRate: total > 0 ? Math.round((p.wins / total) * 100) : 0,
+        lastUpdatedAtMs: p.lastUpdatedAtMs,
+        cooldownMsLeft,
+        cooldownLabel: cooldownMsLeft > 0 ? formatCooldownLeft(cooldownMsLeft) : undefined,
       };
     })
     .filter((x) => x.total > 0);
@@ -1050,9 +1351,16 @@ export function getAiKnowledgeInsights(rawState: PersistentAiKnowledgeState): Ai
     .filter((x) => x.winRate >= 55)
     .sort((a, b) => b.winRate - a.winRate || b.total - a.total)
     .slice(0, 4);
+
+  // Weak / Cooldown markets auto-expire & clear after 15 minutes so they become eligible again
   const weakPairs = [...pairRanked]
-    .filter((x) => x.winRate < 50 && x.total >= 2)
-    .sort((a, b) => a.winRate - b.winRate || b.total - a.total)
+    .filter((x) => {
+      const prof = state.symbolProfiles[x.key];
+      const hasActiveCooldown = Boolean(prof?.marketCooldownUntilMs && prof.marketCooldownUntilMs > nowMs);
+      const isWeakRecent = x.winRate < 50 && x.total >= 2 && (x.cooldownMsLeft ?? 0) > 0;
+      return (hasActiveCooldown || isWeakRecent) && (x.cooldownMsLeft ?? 0) > 0;
+    })
+    .sort((a, b) => (b.cooldownMsLeft ?? 0) - (a.cooldownMsLeft ?? 0) || a.winRate - b.winRate)
     .slice(0, 4);
 
   const hourRanked = rankBuckets(
@@ -1116,9 +1424,8 @@ export interface KnowledgePlanEvaluation {
 }
 
 /**
- * Consults persistent AI Knowledge before issuing any signal to avoid repeated losing traps
+ * Consults persistent AI Knowledge before issuing any signal to enforce 15-minute loss-market/trap cooldowns
  * and prioritize high-win-rate setups, S/R zones, trends, volatility regimes, and UTC+6 hours.
- * Uses payout-aware break-even probability (1 / (1 + r)) and Wilson 95% CI.
  */
 export function evaluateAiKnowledgePlan(
   rawState: PersistentAiKnowledgeState | null | undefined,
@@ -1131,8 +1438,10 @@ export function evaluateAiKnowledgePlan(
     mode?: string;
     entryTimeSec?: number;
     payoutPct?: number;
+    nowMs?: number;
   }
 ): KnowledgePlanEvaluation {
+  const nowMs = input.nowMs ?? Date.now();
   const payoutPct = typeof input.payoutPct === 'number' && input.payoutPct > 0 ? input.payoutPct : 80;
   if (!rawState || rawState.totalVerified === 0) {
     const base = classifyVerificationTier({ wins: 0, losses: 0, payoutPct });
@@ -1165,11 +1474,30 @@ export function evaluateAiKnowledgePlan(
   const volStat = input.volatilityRegime ? state.volatilityStats[String(input.volatilityRegime)] : undefined;
   const modeStat = input.mode ? state.modeStats[input.mode] : undefined;
 
-  if (symProf && symProf.avoidSetups.includes(input.setupType)) {
+  // 15-minute cooldown check for market after a loss (auto-expires after 15 minutes)
+  if (symProf && typeof symProf.marketCooldownUntilMs === 'number' && symProf.marketCooldownUntilMs > nowMs) {
+    const msLeft = symProf.marketCooldownUntilMs - nowMs;
     avoid = true;
-    avoidReason = `AI Knowledge avoiding ${input.setupType} on ${symProf.marketName} due to prior losses`;
+    avoidReason = `15m loss cooldown active on ${symProf.marketName} (${formatCooldownLeft(msLeft)})`;
     warningReasons.push(avoidReason);
     scoreDelta -= 14;
+  }
+
+  // 15-minute expiry check for Weak / Avoided setup traps on this market
+  if (symProf && symProf.avoidSetups.includes(input.setupType)) {
+    const setupExpiry =
+      symProf.avoidSetupsExpiry?.[input.setupType] ??
+      ((symProf.lastLossAtMs ?? symProf.lastUpdatedAtMs) + WEAK_TRAP_EXPIRY_MS);
+    if (nowMs < setupExpiry) {
+      avoid = true;
+      avoidReason =
+        avoidReason ??
+        `AI Knowledge avoiding ${input.setupType} on ${symProf.marketName} (${formatCooldownLeft(
+          setupExpiry - nowMs
+        )})`;
+      warningReasons.push(avoidReason);
+      scoreDelta -= 14;
+    }
   }
 
   if (symProf && (symProf.currentStreak ?? 0) <= -3) {
@@ -1185,10 +1513,19 @@ export function evaluateAiKnowledgePlan(
       scoreDelta += 6;
       matchedReasons.push(`Strong zone ${zoneKey.replace('::', ' in ')} (${ztStat.winRate}% WR)`);
     } else if (ztStat.winRate <= 34) {
-      avoid = true;
-      avoidReason = avoidReason ?? `AI Knowledge flagged ${zoneKey.replace('::', ' in ')} (${ztStat.winRate}% WR)`;
+      const zoneCooldownActive = nowMs - ztStat.lastUpdatedAtMs < WEAK_TRAP_EXPIRY_MS;
+      if (zoneCooldownActive) {
+        avoid = true;
+        avoidReason =
+          avoidReason ??
+          `AI Knowledge flagged ${zoneKey.replace('::', ' in ')} (${ztStat.winRate}% WR · ${formatCooldownLeft(
+            ztStat.lastUpdatedAtMs + WEAK_TRAP_EXPIRY_MS - nowMs
+          )})`;
+        scoreDelta -= 12;
+      } else {
+        scoreDelta -= 5;
+      }
       warningReasons.push(`Weak zone ${zoneKey.replace('::', ' in ')} (${ztStat.winRate}% WR)`);
-      scoreDelta -= 12;
     }
   }
 
@@ -1253,17 +1590,6 @@ export function evaluateAiKnowledgePlan(
     }
   }
 
-  const bestZoneLabel = symProf?.bestZone ? symProf.bestZone.replace(/_/g, ' ') : String(input.snrZone).replace(/_/g, ' ');
-  const planSummary = avoid
-    ? avoidReason!
-    : `AI Plan: ${input.setupType} · Best Zone: ${bestZoneLabel} (${input.trendContext})`;
-
-  const knowledgeTag = avoid
-    ? 'AI Avoided'
-    : scoreDelta >= 4
-    ? `AI Boost +${scoreDelta}`
-    : `${state.winRate}% Global (${state.totalVerified})`;
-
   const statWins = setupStat?.wins ?? symProf?.wins ?? 0;
   const statLosses = setupStat?.losses ?? symProf?.losses ?? 0;
   const statsCheck = classifyVerificationTier({
@@ -1274,13 +1600,34 @@ export function evaluateAiKnowledgePlan(
   });
 
   if (statsCheck.tier === 'LOW_RELIABILITY') {
-    avoid = true;
-    avoidReason =
-      avoidReason ??
-      `Statistically below break-even (${(statsCheck.breakEven01 * 100).toFixed(1)}% needed at ${payoutPct}% payout)`;
-    warningReasons.push(avoidReason);
-    scoreDelta -= 10;
+    const lastSetupOrSymLoss = setupStat?.lastUpdatedAtMs ?? symProf?.lastLossAtMs ?? symProf?.lastUpdatedAtMs ?? 0;
+    const withinCooldown = lastSetupOrSymLoss > 0 && nowMs - lastSetupOrSymLoss < WEAK_TRAP_EXPIRY_MS;
+    if (withinCooldown) {
+      avoid = true;
+      avoidReason =
+        avoidReason ??
+        `Statistically below break-even (${(statsCheck.breakEven01 * 100).toFixed(1)}% needed at ${payoutPct}% payout · ${formatCooldownLeft(
+          lastSetupOrSymLoss + WEAK_TRAP_EXPIRY_MS - nowMs
+        )})`;
+      scoreDelta -= 10;
+    } else {
+      scoreDelta -= 5;
+    }
+    warningReasons.push(
+      `Below break-even (${(statsCheck.breakEven01 * 100).toFixed(1)}% needed at ${payoutPct}% payout)`
+    );
   }
+
+  const bestZoneLabel = symProf?.bestZone ? symProf.bestZone.replace(/_/g, ' ') : String(input.snrZone).replace(/_/g, ' ');
+  const planSummary = avoid
+    ? avoidReason!
+    : `AI Plan: ${input.setupType} · Best Zone: ${bestZoneLabel} (${input.trendContext})`;
+
+  const knowledgeTag = avoid
+    ? 'AI Cooldown (15m)'
+    : scoreDelta >= 4
+    ? `AI Boost +${scoreDelta}`
+    : `${state.winRate}% Global (${state.totalVerified})`;
 
   return {
     scoreDelta,
@@ -1296,3 +1643,119 @@ export function evaluateAiKnowledgePlan(
     warningReasons,
   };
 }
+
+export interface KnowledgeTransferContext {
+  hasKnowledge: boolean;
+  totalVerified: number;
+  winRate: number;
+  directWinRate: number;
+  currentStreak: number;
+  learnedRules: string[];
+  symbolSummary: string | null;
+  recentLessons: string[];
+  summaryPrompt: string;
+}
+
+/**
+ * Compiles all saved Self-Learning AI Knowledge (from previous models & sessions)
+ * into a compact, deterministic Knowledge Transfer briefing for upgraded AI models.
+ */
+export function buildKnowledgeTransferContext(
+  rawState: PersistentAiKnowledgeState | null | undefined,
+  symbol?: string
+): KnowledgeTransferContext {
+  if (!rawState || rawState.totalVerified === 0) {
+    return {
+      hasKnowledge: false,
+      totalVerified: 0,
+      winRate: 0,
+      directWinRate: 0,
+      currentStreak: 0,
+      learnedRules: [...BASELINE_LEARNED_RULES],
+      symbolSummary: null,
+      recentLessons: [],
+      summaryPrompt: 'Prior AI Knowledge: Baseline trap filters active (0 verified historical trades yet).',
+    };
+  }
+
+  const state = normalizeAiKnowledgeState(rawState);
+  const insights = getAiKnowledgeInsights(state);
+  const symProf = symbol ? state.symbolProfiles[symbol] : undefined;
+
+  const symbolSummary = symProf
+    ? `${symProf.marketName}: ${symProf.wins}W/${symProf.losses}L (${symProf.winRate}% WR, bestSetup=${
+        symProf.bestSetup ?? 'N/A'
+      }, bestZone=${symProf.bestZone ?? 'N/A'}, avoid=[${
+        symProf.avoidSetups.join(', ') || 'none'
+      }], weakHoursUTC6=[${symProf.weakHoursUtc6.join(', ') || 'none'}])`
+    : null;
+
+  const parts: string[] = [
+    `Global Memory: ${state.totalVerified} verified trades (${state.wins}W/${state.losses}L/${state.draws}D, ${state.winRate}% WR, ${state.directWinRate}% direct, streak=${state.currentStreak}).`,
+  ];
+
+  if (state.moneyManagement) {
+    parts.push(
+      `Account Growth Memory: Optimal Risk=${state.moneyManagement.optimalRiskPct}%, TP Hits=${state.moneyManagement.targetHitsCount}, SL Stops=${state.moneyManagement.stopLossHitsCount}, Best Tier=${state.moneyManagement.bestCompoundingTier}, Note=${state.moneyManagement.growthRuleNote}.`
+    );
+  }
+
+  if (insights.topSetups.length > 0) {
+    parts.push(
+      `High-Edge Setups: ${insights.topSetups.map((s) => `${s.label} (${s.winRate}%/${s.total})`).join(', ')}.`
+    );
+  }
+  if (insights.weakSetups.length > 0) {
+    parts.push(
+      `Active 15m Weak Setups: ${insights.weakSetups.map((s) => `${s.label} (${s.winRate}%/${s.total})`).join(', ')}.`
+    );
+  }
+  if (insights.topPairs.length > 0) {
+    parts.push(
+      `Best Pairs: ${insights.topPairs.map((p) => `${p.label} (${p.winRate}%)`).join(', ')}.`
+    );
+  }
+  if (insights.weakPairs.length > 0) {
+    parts.push(
+      `Active 15m Cooldown Pairs: ${insights.weakPairs.map((p) => `${p.label} (${p.cooldownLabel ?? `${p.winRate}%`})`).join(', ')}.`
+    );
+  }
+  if (insights.avoidHoursUtc6.length > 0) {
+    parts.push(
+      `Avoid UTC+6 Hours: ${insights.avoidHoursUtc6.map((h) => `${h.label} (${h.winRate}%)`).join(', ')}.`
+    );
+  }
+  if (insights.topLossReason) {
+    parts.push(
+      `Top Historical Loss Cause: ${insights.topLossReason.label} (${insights.topLossReason.count}x).`
+    );
+  }
+  if (symbolSummary) {
+    parts.push(`Target Pair Memory -> ${symbolSummary}.`);
+  }
+
+  const recentLessons = state.recentLossLessons
+    .slice(0, 4)
+    .map((l) => `${l.marketName} [${l.reasonCode}]: ${l.correctiveAction}`);
+  if (recentLessons.length > 0) {
+    parts.push(`Recent Loss Lessons: ${recentLessons.join(' | ')}`);
+  }
+
+  const rules = state.learnedRules.slice(0, 6);
+  if (rules.length > 0) {
+    parts.push(`Transferred Rules: ${rules.join(' ; ')}`);
+  }
+
+  return {
+    hasKnowledge: true,
+    totalVerified: state.totalVerified,
+    winRate: state.winRate,
+    directWinRate: state.directWinRate,
+    currentStreak: state.currentStreak,
+    learnedRules: rules,
+    symbolSummary,
+    recentLessons,
+    summaryPrompt: parts.join(' '),
+  };
+}
+

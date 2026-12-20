@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { TickMarkType } from 'lightweight-charts';
 import { classifyStrictCandle, evaluateEnhancedOtcConfluence } from './otcCandlePatterns.ts';
 import {
+  WEAK_TRAP_EXPIRY_MS,
+  buildKnowledgeTransferContext,
   createInitialAiKnowledgeState,
+  diagnoseLossCauseDetailed,
   evaluateAiKnowledgePlan,
   getAiKnowledgeInsights,
   learnFromSettledSignal,
@@ -174,21 +177,49 @@ test('AI Knowledge diagnoses LOSS reasons, builds corrective plan, and avoids re
     settledAtMs: ts,
   });
 
+  const lossTs = 1_700_000_240_000;
   state = learnFromSettledSignal(state, makeLoss('sig-1', 1_700_000_120_000));
-  state = learnFromSettledSignal(state, makeLoss('sig-2', 1_700_000_240_000));
+  state = learnFromSettledSignal(state, makeLoss('sig-2', lossTs));
 
   assert.equal(state.losses, 2);
   assert.equal(state.recentLossLessons[0].reasonCode, 'COUNTER_TREND_MIDRANGE');
+  assert.ok(Boolean(state.recentLossLessons[0].whatWouldPrevent));
+  assert.ok((state.recentLossLessons[0].fixChecklist?.length ?? 0) >= 2);
   assert.ok(state.symbolProfiles['EURUSD_otc'].avoidSetups.includes('PULLBACK_RECLAIM'));
 
-  const plan = evaluateAiKnowledgePlan(state, {
+  // Within 15 minutes of loss -> blocked under Weak / Avoided Traps
+  const planDuringCooldown = evaluateAiKnowledgePlan(state, {
     symbol: 'EURUSD_otc',
     setupType: 'PULLBACK_RECLAIM',
     snrZone: 'MID_RANGE',
     trendContext: 'BEARISH',
+    nowMs: lossTs + 60_000,
   });
-  assert.equal(plan.avoid, true);
-  assert.ok(plan.scoreDelta < 0);
+  assert.equal(planDuringCooldown.avoid, true);
+  assert.ok(planDuringCooldown.scoreDelta < 0);
+
+  const insightsDuringCooldown = getAiKnowledgeInsights(state, lossTs + 60_000);
+  assert.ok(insightsDuringCooldown.weakSetups.some((s) => s.key === 'PULLBACK_RECLAIM'));
+  assert.ok(insightsDuringCooldown.weakPairs.some((p) => p.key === 'EURUSD_otc'));
+
+  // After 15 minutes -> market & setup auto-clear from Weak / Avoided Traps & become eligible again
+  const planAfter15m = evaluateAiKnowledgePlan(state, {
+    symbol: 'EURUSD_otc',
+    setupType: 'PULLBACK_RECLAIM',
+    snrZone: 'MID_RANGE',
+    trendContext: 'BEARISH',
+    nowMs: lossTs + WEAK_TRAP_EXPIRY_MS + 1000,
+  });
+  assert.equal(planAfter15m.avoid, false);
+
+  const insightsAfter15m = getAiKnowledgeInsights(state, lossTs + WEAK_TRAP_EXPIRY_MS + 1000);
+  assert.equal(insightsAfter15m.weakSetups.length, 0);
+  assert.equal(insightsAfter15m.weakPairs.length, 0);
+
+  const diag = diagnoseLossCauseDetailed(makeLoss('sig-diag', lossTs));
+  assert.equal(diag.reasonCode, 'COUNTER_TREND_MIDRANGE');
+  assert.ok(diag.whatWouldPrevent.length > 10);
+  assert.ok(diag.fixChecklist.length >= 2);
 });
 
 test('Chart Dhaka UTC+6 formatter shifts UTC timestamps by +6 hours accurately', () => {
@@ -309,4 +340,65 @@ test('AI Knowledge v2 deduplicates WIN/LOSS/DRAW strictly, tracks Direct vs MTG 
   assert.ok(insights.topSetups.length >= 1);
   assert.ok(insights.confidenceCalibration.length >= 1);
 });
+
+test('buildKnowledgeTransferContext transfers prior model wins, losses, rules, weak setups, and lessons losslessly', () => {
+  const emptyCtx = buildKnowledgeTransferContext(null, 'EURUSD_otc');
+  assert.equal(emptyCtx.hasKnowledge, false);
+  assert.equal(emptyCtx.totalVerified, 0);
+
+  let state = createInitialAiKnowledgeState();
+  const baseSig = (
+    id: string,
+    symbol: string,
+    finalOutcome: SavedOtcSignal['finalOutcome'],
+    setupType: string,
+    ts: number
+  ): SavedOtcSignal => ({
+    id,
+    symbol,
+    marketName: symbol === 'EURUSD_otc' ? 'EUR/USD (OTC)' : 'GBP/USD (OTC)',
+    marketType: 'OTC',
+    direction: 'CALL',
+    entryTimeSec: Math.floor(ts / 1000),
+    mtgTimeSec: Math.floor(ts / 1000) + 60,
+    expiryTimeSec: Math.floor(ts / 1000) + 60,
+    entryPrice: 1.09,
+    exitPrice: finalOutcome === 'LOSS' ? 1.089 : 1.091,
+    mtgExitPrice: null,
+    confidence: 80,
+    accuracyScore: 82,
+    payout: 86,
+    mode: 'AUTO_AI',
+    trendLabel: finalOutcome === 'LOSS' ? 'BEARISH' : 'BULLISH',
+    reason: 'Model continuity check',
+    confirmations: [],
+    setupType,
+    snrZone: finalOutcome === 'LOSS' ? 'MID_RANGE' : 'AT_SUPPORT',
+    trendContext: finalOutcome === 'LOSS' ? 'BEARISH' : 'BULLISH',
+    volatilityRegime: 'HEALTHY',
+    directOutcome: finalOutcome === 'DIRECT_WIN' ? 'WIN' : 'LOSS',
+    mtgOutcome: finalOutcome === 'LOSS' ? 'LOSS' : 'NOT_NEEDED',
+    finalOutcome,
+    netPnl: finalOutcome === 'LOSS' ? -2.0 : 1.72,
+    mtgEnabled: true,
+    createdAtMs: ts - 60_000,
+    settledAtMs: ts,
+  });
+
+  state = learnFromSettledSignal(state, baseSig('kt-1', 'EURUSD_otc', 'DIRECT_WIN', 'EMA_PULLBACK', 1_700_000_120_000));
+  state = learnFromSettledSignal(state, baseSig('kt-2', 'EURUSD_otc', 'DIRECT_WIN', 'EMA_PULLBACK', 1_700_000_240_000));
+  state = learnFromSettledSignal(state, baseSig('kt-3', 'EURUSD_otc', 'LOSS', 'MID_FADE', 1_700_000_360_000));
+  state = learnFromSettledSignal(state, baseSig('kt-4', 'EURUSD_otc', 'LOSS', 'MID_FADE', 1_700_000_480_000));
+
+  const ctx = buildKnowledgeTransferContext(state, 'EURUSD_otc');
+  assert.equal(ctx.hasKnowledge, true);
+  assert.equal(ctx.totalVerified, 4);
+  assert.equal(ctx.winRate, 50);
+  assert.ok(ctx.symbolSummary?.includes('EUR/USD (OTC)'));
+  assert.ok(ctx.symbolSummary?.includes('MID_FADE'));
+  assert.ok(ctx.recentLessons.length >= 1);
+  assert.ok(ctx.summaryPrompt.includes('Global Memory: 4 verified trades'));
+  assert.ok(ctx.summaryPrompt.includes('Target Pair Memory'));
+});
+
 
