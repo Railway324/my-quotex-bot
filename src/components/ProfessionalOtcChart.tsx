@@ -140,7 +140,14 @@ export function ProfessionalOtcChart(props: ProfessionalOtcChartProps) {
   const supportLineRef = useRef<IPriceLine | null>(null);
   const resistanceLineRef = useRef<IPriceLine | null>(null);
   const entryLineRef = useRef<IPriceLine | null>(null);
-  const lastLoadedMetaRef = useRef<{ symbol: string; period: number; firstTime: number; length: number; lastTime: number } | null>(null);
+  const lastLoadedMetaRef = useRef<{
+    symbol: string;
+    period: number;
+    firstTime: number;
+    length: number;
+    lastTime: number;
+    closedTailSig: string;
+  } | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{
     time: string;
     o: number;
@@ -311,13 +318,28 @@ export function ProfessionalOtcChart(props: ProfessionalOtcChartProps) {
     const last = safeCandles[safeCandles.length - 1];
     const prev = lastLoadedMetaRef.current;
 
+    const closedTailSig = safeCandles
+      .slice(Math.max(0, safeCandles.length - 6), Math.max(0, safeCandles.length - 1))
+      .map((c) => `${c.time}:${c.open}:${c.high}:${c.low}:${c.close}`)
+      .join('|');
+    const prevClosedUnchanged =
+      prev !== null &&
+      safeCandles.length === prev.length &&
+      closedTailSig === prev.closedTailSig;
+
     const canIncrementalUpdate =
       prev !== null &&
       prev.symbol === symbol &&
       prev.period === period &&
       prev.firstTime === first.time &&
-      (safeCandles.length === prev.length || safeCandles.length === prev.length + 1) &&
-      last.time >= prev.lastTime;
+      last.time >= prev.lastTime &&
+      (prevClosedUnchanged ||
+        (safeCandles.length === prev.length + 1 &&
+          safeCandles.length >= 2 &&
+          safeCandles
+            .slice(Math.max(0, safeCandles.length - 7), Math.max(0, safeCandles.length - 2))
+            .map((c) => `${c.time}:${c.open}:${c.high}:${c.low}:${c.close}`)
+            .join('|') === prev.closedTailSig));
 
     if (canIncrementalUpdate) {
       try {
@@ -347,6 +369,7 @@ export function ProfessionalOtcChart(props: ProfessionalOtcChartProps) {
           firstTime: first.time,
           length: safeCandles.length,
           lastTime: last.time,
+          closedTailSig,
         };
         return;
       } catch {
@@ -387,6 +410,7 @@ export function ProfessionalOtcChart(props: ProfessionalOtcChartProps) {
       firstTime: first.time,
       length: safeCandles.length,
       lastTime: last.time,
+      closedTailSig,
     };
   }, [safeCandles, period, symbol]);
 

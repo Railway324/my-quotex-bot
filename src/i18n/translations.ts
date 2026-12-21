@@ -5,6 +5,7 @@ export interface AppCopy {
   brandSubtitle: string;
   navDashboard: string;
   navSignals: string;
+  navAiLab: string;
   navHistory: string;
   navProfile: string;
   heroTitleLine1: string;
@@ -78,6 +79,7 @@ export interface AppCopy {
   pendingText: string;
   emptyHistory: string;
   clearHistory: string;
+  historyDecoupledNote: string;
   cloudSynced: string;
   localCache: string;
   retrySync: string;
@@ -91,17 +93,6 @@ export interface AppCopy {
   quoteTitle: string;
   bestMarketLabel: string;
   bestStreakLabel: string;
-  balanceLabel: string;
-  addFundsLabel: string;
-  targetProfitLabel: string;
-  remainingTargetLabel: string;
-  stopLossLabel: string;
-  remainingSlLabel: string;
-  aiStakeLabel: string;
-  sessionPnlLabel: string;
-  targetReachedBanner: string;
-  stopLossReachedBanner: string;
-  insufficientBalanceBanner: string;
   whyLostLabel: string;
   whatWouldPreventLabel: string;
   whatToFixLabel: string;
@@ -113,6 +104,7 @@ const EN_COPY: AppCopy = {
   brandSubtitle: 'QUOTEX AI SIGNAL ENGINE',
   navDashboard: 'Dashboard',
   navSignals: 'Signals',
+  navAiLab: 'AI Lab',
   navHistory: 'History',
   navProfile: 'Profile',
   heroTitleLine1: 'Smarter Analysis',
@@ -186,6 +178,8 @@ const EN_COPY: AppCopy = {
   pendingText: 'Pending',
   emptyHistory: 'No signals recorded in this range yet. Start Ai auto Signal in the Signals tab.',
   clearHistory: 'Clear',
+  historyDecoupledNote:
+    'AI Knowledge & all loss lessons are saved separately from History — clearing History never deletes what the AI learned.',
   cloudSynced: 'Cloud Synced',
   localCache: 'Local Cache',
   retrySync: 'Retry Sync',
@@ -199,17 +193,6 @@ const EN_COPY: AppCopy = {
   quoteTitle: 'Trade with Discipline, Powered by Live Data',
   bestMarketLabel: 'Best Pair',
   bestStreakLabel: 'Best Streak',
-  balanceLabel: 'Balance',
-  addFundsLabel: '+ Add',
-  targetProfitLabel: 'Target (TP)',
-  remainingTargetLabel: 'Left TP',
-  stopLossLabel: 'Stop Loss (SL)',
-  remainingSlLabel: 'SL Safe',
-  aiStakeLabel: 'AI Stake',
-  sessionPnlLabel: 'Session',
-  targetReachedBanner: 'Target Profit completed! Auto signals stopped to lock your profit.',
-  stopLossReachedBanner: 'Stop Loss limit reached! Auto signals stopped to protect capital.',
-  insufficientBalanceBanner: 'Balance below $1.00 minimum per signal. Add funds to continue.',
   whyLostLabel: 'Why Lost',
   whatWouldPreventLabel: 'Preventable By',
   whatToFixLabel: 'What To Fix',
@@ -221,6 +204,7 @@ const BN_COPY: AppCopy = {
   brandSubtitle: 'কোটেক্স এআই সিগন্যাল ইঞ্জিন',
   navDashboard: 'ড্যাশবোর্ড',
   navSignals: 'সিগন্যাল',
+  navAiLab: 'এআই ল্যাব',
   navHistory: 'হিস্ট্রি',
   navProfile: 'প্রোফাইল',
   heroTitleLine1: 'স্মার্ট অ্যানালাইসিস',
@@ -294,6 +278,8 @@ const BN_COPY: AppCopy = {
   pendingText: 'চলমান',
   emptyHistory: 'এই সময়ে কোনো সিগন্যাল নেই। সিগন্যাল ট্যাব থেকে Ai auto Signal চালু করুন।',
   clearHistory: 'মুছুন',
+  historyDecoupledNote:
+    'AI Knowledge ও সব ভুলের শিক্ষা History থেকে আলাদাভাবে সেভ থাকে — History ডিলিট করলেও AI-এর শেখা তথ্য কখনো মুছে যাবে না।',
   cloudSynced: 'ক্লাউড সেভড',
   localCache: 'লোকাল ক্যাশ',
   retrySync: 'রিট্রাই সিঙ্ক',
@@ -307,17 +293,6 @@ const BN_COPY: AppCopy = {
   quoteTitle: 'আত্মবিশ্বাস ও রিয়েল চার্ট ডেটা দিয়ে স্মার্ট ট্রেড করুন',
   bestMarketLabel: 'সেরা মার্কেট',
   bestStreakLabel: 'সর্বোচ্চ স্ট্রিক',
-  balanceLabel: 'ব্যালেন্স',
-  addFundsLabel: '+ যোগ',
-  targetProfitLabel: 'টার্গেট (TP)',
-  remainingTargetLabel: 'বাকি টার্গেট',
-  stopLossLabel: 'লস টার্গেট (SL)',
-  remainingSlLabel: 'SL বাকি',
-  aiStakeLabel: 'AI স্টেক',
-  sessionPnlLabel: 'সেশন',
-  targetReachedBanner: 'টার্গেট প্রফিট পূরণ হয়েছে! প্রফিট সুরক্ষিত রাখতে সিগন্যাল অটো বন্ধ করা হয়েছে।',
-  stopLossReachedBanner: 'স্টপ লস (SL) সীমা পূর্ণ হয়েছে! মূলধন বাঁচাতে সিগন্যাল অটো বন্ধ করা হয়েছে।',
-  insufficientBalanceBanner: 'প্রতি সিগন্যালে ন্যূনতম $1.00 প্রয়োজন। ব্যালেন্স যোগ করুন।',
   whyLostLabel: 'কেন লস হলো',
   whatWouldPreventLabel: 'কী করলে লস হতো না',
   whatToFixLabel: 'কী ফিক্স করতে হবে',

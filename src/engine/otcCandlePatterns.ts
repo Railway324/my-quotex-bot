@@ -416,42 +416,52 @@ export function evaluateEnhancedOtcConfluence(input: {
       ? trends['5m'] === 'BEARISH' && trends['1m'] === 'BEARISH' && trendlineSlope === 'DOWN'
       : trends['5m'] === 'BEARISH' || trendlineSlope === 'DOWN' || structure.trend === 'BEARISH');
 
-  // Require real rejection wick or reclaim close away from S/R so squeezing candles don't trigger SNR_BREAKTHROUGH losses
+  // Prevent SNR_BREAKTHROUGH traps: require decisive rejection wick OR strong reclaim engulf away from level,
+  // and block momentum/continuation entries crashing directly into an unbroken opposing S/R barrier.
+  const isSqueezingIntoResistance = c3.color === 'GREEN' && c3.upperWickRatio < 0.14;
+  const isSqueezingIntoSupport = c3.color === 'RED' && c3.lowerWickRatio < 0.14;
+
   const isSnrBounceUp =
     (snrZone === 'AT_SUPPORT' || snrZone === 'DEMAND_ZONE') &&
     c4.color === 'GREEN' &&
-    c4.bodyRatio >= 0.38 &&
-    c4.upperWickRatio < 0.22 &&
-    (c4.lowerWickRatio >= 0.18 || (c3.color === 'RED' && latest.close > prev.open)) &&
+    c4.bodyRatio >= 0.42 &&
+    c4.upperWickRatio < 0.18 &&
+    (c4.lowerWickRatio >= 0.24 || (c3.color === 'RED' && latest.close > prev.open && c4.bodyRatio >= 0.48)) &&
+    !(isSqueezingIntoSupport && c4.lowerWickRatio < 0.24) &&
     trends['5m'] !== 'BEARISH';
 
   const isSnrRejectDown =
     (snrZone === 'AT_RESISTANCE' || snrZone === 'SUPPLY_ZONE') &&
     c4.color === 'RED' &&
-    c4.bodyRatio >= 0.38 &&
-    c4.lowerWickRatio < 0.22 &&
-    (c4.upperWickRatio >= 0.18 || (c3.color === 'GREEN' && latest.close < prev.open)) &&
+    c4.bodyRatio >= 0.42 &&
+    c4.lowerWickRatio < 0.18 &&
+    (c4.upperWickRatio >= 0.24 || (c3.color === 'GREEN' && latest.close < prev.open && c4.bodyRatio >= 0.48)) &&
+    !(isSqueezingIntoResistance && c4.upperWickRatio < 0.24) &&
     trends['5m'] !== 'BULLISH';
 
   const isCleanMomentumUp =
+    snrZone !== 'AT_RESISTANCE' &&
+    snrZone !== 'SUPPLY_ZONE' &&
     c3.color === 'GREEN' &&
     c4.color === 'GREEN' &&
     !c3.isStrictDoji &&
-    c4.bodyRatio >= 0.40 &&
-    c4.upperWickRatio < 0.22 &&
+    c4.bodyRatio >= 0.42 &&
+    c4.upperWickRatio < 0.20 &&
     (isMidRangeZone
-      ? trends['5m'] === 'BULLISH' && trends['1m'] === 'BULLISH' && trendlineSlope === 'UP' && buyerPressurePct >= 62
+      ? trends['5m'] === 'BULLISH' && trends['1m'] === 'BULLISH' && trendlineSlope === 'UP' && buyerPressurePct >= 64
       : trends['5m'] === 'BULLISH' || trendlineSlope === 'UP') &&
     trends['15m'] !== 'BEARISH';
 
   const isCleanMomentumDown =
+    snrZone !== 'AT_SUPPORT' &&
+    snrZone !== 'DEMAND_ZONE' &&
     c3.color === 'RED' &&
     c4.color === 'RED' &&
     !c3.isStrictDoji &&
-    c4.bodyRatio >= 0.40 &&
-    c4.lowerWickRatio < 0.22 &&
+    c4.bodyRatio >= 0.42 &&
+    c4.lowerWickRatio < 0.20 &&
     (isMidRangeZone
-      ? trends['5m'] === 'BEARISH' && trends['1m'] === 'BEARISH' && trendlineSlope === 'DOWN' && sellerPressurePct >= 62
+      ? trends['5m'] === 'BEARISH' && trends['1m'] === 'BEARISH' && trendlineSlope === 'DOWN' && sellerPressurePct >= 64
       : trends['5m'] === 'BEARISH' || trendlineSlope === 'DOWN') &&
     trends['15m'] !== 'BULLISH';
 

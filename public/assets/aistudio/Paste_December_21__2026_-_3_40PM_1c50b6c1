@@ -1,0 +1,1419 @@
+PROJECT TITLE:
+Advanced Self-Learning AI Knowledge & Adaptive Signal
+Intelligence System for an Existing Binary Signal Bot
+
+ROLE:
+Act as a senior AI/ML engineer, quantitative researcher,
+backend architect, database engineer and full-stack developer.
+
+You are working on an EXISTING binary options signal
+application. Your task is to integrate a production-oriented,
+evidence-based Self-Learning AI Knowledge & Use system
+without breaking any existing working functionality.
+
+==================================================
+1. EXISTING SYSTEM CONTEXT
+==================================================
+
+The application already has:
+
+- A separate Python PyQuotex service.
+- An existing backend server.
+- Live market price collection.
+- Historical and live candlestick collection.
+- Available market list validation.
+- Market and chart analysis.
+- Existing signal generation logic.
+- Existing frontend and backend architecture.
+
+The application receives Quotex market data through our
+existing backend server, which communicates with the
+separate Python PyQuotex service.
+
+IMPORTANT:
+
+Before implementing anything:
+
+1. Inspect the entire existing project structure.
+2. Understand the existing data flow.
+3. Identify the current signal generation engine.
+4. Identify existing APIs, database models and services.
+5. Understand candle synchronization and timestamps.
+6. Identify existing market validation logic.
+7. Identify existing authentication and permissions.
+8. Detect existing AI and indicator implementations.
+9. Create an integration plan based on the actual code.
+
+Do not assume the technology stack.
+
+Do not replace the existing PyQuotex service.
+
+Do not create duplicate market data connections.
+
+Do not bypass existing backend validation.
+
+Do not expose trading credentials or session information
+to the frontend or AI model.
+
+Do not remove existing features.
+
+Implement the new functionality as a modular,
+backward-compatible intelligence layer.
+
+==================================================
+2. PRIMARY OBJECTIVE
+==================================================
+
+Build a new feature named:
+
+"Self-Learning AI Knowledge & Use"
+
+The system must continuously collect, analyze, evaluate,
+remember and learn from historical signal decisions.
+
+The system must learn from:
+
+- Winning signals.
+- Losing signals.
+- Draw results.
+- Incorrect predictions.
+- Market condition changes.
+- Entry timing mistakes.
+- Expiry timing mistakes.
+- Indicator failures.
+- Incorrect trend identification.
+- Support and resistance failures.
+- False breakouts.
+- Volatility changes.
+- Repeated decision mistakes.
+- Successful market patterns.
+- Rejected and skipped signal opportunities.
+
+The objective is to improve future decision quality,
+probability calibration, statistical reliability and
+risk-adjusted expected value.
+
+The objective is NOT to guarantee winning trades.
+
+Never implement blind signal reversal.
+
+Never assume that a losing BUY automatically means
+the next similar trade must be a SELL.
+
+Never assume that a winning trade proves a strategy
+is correct.
+
+The AI must support three primary decisions:
+
+- BUY / CALL
+- SELL / PUT
+- NO TRADE / WAIT
+
+==================================================
+3. AI TRADE MEMORY ENGINE
+==================================================
+
+Create a persistent database-backed AI Trade Memory.
+
+Every generated signal must have a unique signal ID.
+
+Before generating or publishing a signal, create an
+immutable decision snapshot containing all information
+available at the decision timestamp.
+
+Store:
+
+- Signal ID.
+- User ID or strategy scope when applicable.
+- Market symbol.
+- Market type.
+- OTC or regular market classification.
+- Timeframe.
+- Expiry duration.
+- Signal generation timestamp.
+- Actual entry timestamp, when available.
+- Expected expiry timestamp.
+- Entry price.
+- Available payout at decision time.
+- Published signal direction.
+- Original strategy direction.
+- AI-adjusted direction.
+- Original confidence.
+- Calibrated confidence.
+- BUY probability.
+- SELL probability.
+- DRAW probability when relevant.
+- Market trend.
+- Market structure.
+- Market regime.
+- Volatility.
+- Momentum.
+- Candle patterns.
+- Support and resistance levels.
+- Indicator values.
+- Relevant historical candle window.
+- Candle completion state.
+- Price feed freshness.
+- Data quality score.
+- Strategy version.
+- Model version.
+- Knowledge version.
+- Applied knowledge IDs.
+- Decision reason codes.
+- Rejection reason codes.
+- Final decision.
+
+Store the original decision snapshot separately from
+future outcome information.
+
+Never modify historical snapshots using future data.
+
+Track NO TRADE decisions separately for research and
+counterfactual analysis.
+
+Use persistent storage so AI memory survives:
+
+- Server restart.
+- Application restart.
+- Deployment.
+- Model reload.
+- Scheduled learning jobs.
+
+Do not rely only on LLM conversation history or
+in-memory variables.
+
+==================================================
+4. AUTOMATIC RESULT VERIFICATION ENGINE
+==================================================
+
+Implement a reliable result verification service.
+
+After the defined expiry timestamp:
+
+- Retrieve the correct settlement price through the
+  existing validated data service.
+- Verify instrument identity.
+- Verify market type.
+- Verify entry timestamp.
+- Verify expiry timestamp.
+- Verify price integrity.
+- Verify data feed freshness.
+- Apply the actual settlement rules supported by
+  the existing data source.
+
+Support result statuses:
+
+- PENDING
+- WIN
+- LOSS
+- DRAW
+- INVALID
+- UNKNOWN
+- CANCELLED
+- DATA_ERROR
+
+Never convert missing price data into a LOSS.
+
+Never use the current price as a substitute for a
+missing historical expiry price.
+
+Distinguish between:
+
+1. A generated signal's simulated outcome.
+2. A confirmed executed trade's actual outcome.
+
+Never claim a simulated signal was an executed trade.
+
+If official execution or settlement data is unavailable,
+label the result as simulated or estimated.
+
+Prevent duplicate result processing using idempotent
+jobs and database constraints.
+
+Exclude invalid or unreliable outcomes from training.
+
+Store entry and settlement data source information.
+
+==================================================
+5. AI POST-TRADE ANALYSIS ENGINE
+==================================================
+
+After each verified result, perform structured
+post-trade analysis.
+
+Analyze both winning and losing signals.
+
+For winning signals, evaluate:
+
+- Was the trend correctly identified?
+- Was the entry timing appropriate?
+- Was the expiry suitable?
+- Was momentum supportive?
+- Did support or resistance behave as expected?
+- Was the result consistent with the original thesis?
+- Was the original confidence justified?
+- Was the winning outcome potentially accidental?
+
+For losing signals, investigate:
+
+- Wrong trend detection.
+- Weak confirmation.
+- False breakout.
+- Support or resistance failure.
+- Incorrect momentum interpretation.
+- Excessive volatility.
+- Low volatility.
+- Late entry.
+- Early entry.
+- Incorrect expiry.
+- Market regime transition.
+- Indicator conflict.
+- Candle formation error.
+- Price feed delay.
+- Incomplete candle usage.
+- Data quality problems.
+- Model overconfidence.
+- Ordinary statistical uncertainty.
+
+Return structured findings.
+
+Every finding must include:
+
+- Reason code.
+- Supporting evidence.
+- Evidence strength.
+- Relevant indicator observations.
+- Alternative explanation.
+- Suggested research action.
+- Uncertainty status.
+
+Do not invent a definite loss explanation when
+evidence is insufficient.
+
+Allow:
+
+UNKNOWN_CAUSE
+INSUFFICIENT_EVIDENCE
+NORMAL_STATISTICAL_VARIANCE
+
+Separate observed facts from inferred explanations.
+
+Do not treat a single outcome as proof of causation.
+
+==================================================
+6. MARKET REGIME DETECTION ENGINE
+==================================================
+
+Classify market conditions before generating signals.
+
+Support classifications such as:
+
+- STRONG_BULLISH
+- STRONG_BEARISH
+- WEAK_BULLISH
+- WEAK_BEARISH
+- SIDEWAYS
+- RANGING
+- HIGH_VOLATILITY
+- LOW_VOLATILITY
+- BREAKOUT
+- POSSIBLE_FALSE_BREAKOUT
+- REVERSAL_CANDIDATE
+- UNCERTAIN
+
+Represent trend, volatility and structure separately
+when multiple classifications apply simultaneously.
+
+Use available features such as:
+
+- Candle structure.
+- Return statistics.
+- Trend slope.
+- ATR.
+- EMA relationships.
+- RSI.
+- MACD.
+- ADX.
+- Support and resistance distance.
+- Momentum.
+- Wick-to-body ratio.
+- Recent price behavior.
+
+Only implement indicators supported by the available
+data and actual project architecture.
+
+Do not fabricate volume or other unavailable data.
+
+Separate learning across:
+
+- Different markets.
+- OTC and regular markets.
+- Different timeframes.
+- Different expiries.
+- Different market regimes.
+- Different sessions when statistically justified.
+
+Do not automatically transfer OTC knowledge to
+regular markets or vice versa.
+
+==================================================
+7. HISTORICAL PATTERN SIMILARITY ENGINE
+==================================================
+
+Before finalizing a new signal, search the historical
+AI Trade Memory for similar market conditions.
+
+Compare:
+
+- Market type.
+- Timeframe.
+- Expiry.
+- Trend direction.
+- Trend strength.
+- Volatility.
+- Momentum.
+- Candle structure.
+- Indicator values.
+- Support and resistance distance.
+- Market regime.
+- Recent price behavior.
+- Data quality.
+
+Implement suitable similarity methods based on the
+existing stack, such as:
+
+- Normalized feature distance.
+- Weighted nearest neighbors.
+- Clustering.
+- Statistical pattern matching.
+
+Fit normalization using training data only.
+
+Avoid comparing raw price levels across unrelated
+instruments.
+
+Return:
+
+- Number of matching historical samples.
+- Effective independent sample size.
+- Similarity score.
+- Historical BUY win rate.
+- Historical SELL win rate.
+- Draw rate.
+- Historical expected value.
+- Recent performance.
+- Statistical uncertainty.
+- Pattern stability.
+- Relevant knowledge IDs.
+- Historical failure reasons.
+
+Prevent overlapping candle windows from creating
+misleading sample counts.
+
+Do not treat similarity as a guaranteed prediction.
+
+If historical evidence is insufficient, return
+INSUFFICIENT_HISTORY.
+
+==================================================
+8. COUNTERFACTUAL ANALYSIS ENGINE
+==================================================
+
+For every valid historical signal, evaluate alternative
+decisions for research purposes when data allows.
+
+Example:
+
+Original signal: BUY
+Actual result: LOSS
+
+Research questions:
+
+- Would SELL have won at the same entry and expiry?
+- Would a later confirmed entry have performed better?
+- Would another predefined expiry have performed better?
+- Would NO TRADE have avoided negative expected value?
+
+Store these as hypothetical research results,
+not actual executed trades.
+
+Use actual historical prices and compatible
+settlement rules.
+
+Do not use unavailable future information during
+historical decision reconstruction.
+
+Only evaluate predefined alternative entry and
+expiry configurations.
+
+Do not select the best historical alternative and
+immediately deploy it.
+
+Validate alternative rules on unseen future periods.
+
+Account for multiple testing and selection bias.
+
+A reverse signal may only become eligible when
+independent historical validation, current market
+analysis and expected value all support it.
+
+==================================================
+9. SELF-LEARNING KNOWLEDGE BASE
+==================================================
+
+Create a persistent, searchable and versioned
+AI Knowledge Base.
+
+Knowledge categories:
+
+- Successful patterns.
+- Failed patterns.
+- High-risk conditions.
+- Indicator reliability.
+- Entry timing knowledge.
+- Expiry timing knowledge.
+- Market-specific knowledge.
+- Trend-specific knowledge.
+- Repeated mistakes.
+- Avoided trading conditions.
+- Confidence calibration.
+- Strategy performance.
+- Data quality failures.
+
+Each knowledge record must contain:
+
+- Knowledge ID.
+- Human-readable title.
+- Description.
+- Market scope.
+- Market type.
+- Timeframe.
+- Expiry.
+- Market regime.
+- Applicable conditions.
+- Required confirmations.
+- Supporting sample count.
+- Effective independent sample count.
+- Win count.
+- Loss count.
+- Draw count.
+- Estimated probabilities.
+- Expected value.
+- Statistical uncertainty.
+- Historical validation results.
+- Forward-test results.
+- Recent performance.
+- Evidence strength.
+- Creation date.
+- Last validation date.
+- Expiration or review date.
+- Knowledge version.
+- Parent version.
+- Status.
+
+Knowledge statuses:
+
+- OBSERVED
+- CANDIDATE
+- TESTING
+- VALIDATED
+- APPROVED
+- ACTIVE
+- SUSPENDED
+- EXPIRED
+- REJECTED
+- ROLLED_BACK
+
+A newly discovered rule must never become ACTIVE
+immediately after a WIN or LOSS.
+
+The lifecycle must be:
+
+OBSERVED
+-> CANDIDATE
+-> TESTING
+-> VALIDATED
+-> APPROVED
+-> ACTIVE
+
+Allow suspension and rollback at any stage.
+
+==================================================
+10. ADAPTIVE STRATEGY ENGINE
+==================================================
+
+Create an adaptive intelligence layer on top of the
+existing strategy engine.
+
+The AI must evaluate the historical reliability of
+each available strategy and indicator under the
+current market conditions.
+
+Possible strategies include:
+
+- Trend following.
+- Reversal.
+- Support and resistance.
+- Breakout.
+- Candlestick patterns.
+- Momentum.
+- Existing custom strategies.
+
+Do not replace working strategies unnecessarily.
+
+Adjust strategy influence only when supported by
+validated evidence.
+
+The system may:
+
+- Increase a validated strategy's influence.
+- Reduce an unreliable strategy's influence.
+- Require additional confirmation.
+- Reject a weak signal.
+- Recommend a different validated expiry.
+- Recommend waiting for a completed candle.
+- Select NO TRADE.
+- Consider an opposite direction after independent
+  reanalysis.
+
+The system must never:
+
+- Reverse signals blindly.
+- Change production rules after a single loss.
+- Increase trade frequency only because of a win streak.
+- Use martingale or loss-recovery position sizing.
+- Chase previous losses.
+- Modify its own source code automatically.
+- Deploy untested models automatically.
+
+Use configurable and bounded strategy weight changes.
+
+Maintain a stable baseline strategy for comparison.
+
+==================================================
+11. MACHINE LEARNING ENGINE
+==================================================
+
+Implement a modular machine learning pipeline using
+the actual project technology stack.
+
+Start with interpretable statistical baselines.
+
+Potential models:
+
+- Logistic Regression.
+- Regularized classification models.
+- Random Forest.
+- Gradient Boosting.
+- XGBoost or LightGBM if already supported.
+- Suitable incremental learning models when justified.
+
+Do not introduce unnecessary deep learning complexity.
+
+Do not claim that an LLM alone is a trained
+market prediction model.
+
+Use numerical models and statistical methods for:
+
+- Probability estimation.
+- Pattern evaluation.
+- Model calibration.
+- Performance monitoring.
+- Strategy comparison.
+
+An LLM may optionally be used for:
+
+- Explaining structured findings.
+- Summarizing historical performance.
+- Generating human-readable knowledge descriptions.
+- Explaining why a signal was rejected.
+
+Never use an LLM-generated explanation as a verified
+training label without evidence.
+
+Training must happen outside the real-time signal
+generation path.
+
+Save:
+
+- Model artifact.
+- Feature schema.
+- Training period.
+- Data version.
+- Model version.
+- Training configuration.
+- Validation metrics.
+- Deployment status.
+
+Support reproducible training.
+
+==================================================
+12. CONFIDENCE AND PROBABILITY CALIBRATION
+==================================================
+
+Separate raw strategy confidence from calibrated
+probability estimates.
+
+Do not generate arbitrary confidence percentages.
+
+Estimate probabilities from validated historical data.
+
+Track:
+
+- Predicted probability.
+- Actual observed win frequency.
+- Calibration error.
+- Brier score.
+- Log loss.
+- Reliability curves.
+- Confidence intervals.
+- Effective sample size.
+
+If the model predicts 80% confidence but historical
+outcomes for comparable predictions win only 55%,
+detect this as overconfidence.
+
+Apply calibration using suitable methods such as:
+
+- Platt scaling.
+- Isotonic regression.
+- Other justified calibration techniques.
+
+Use separate chronological calibration data.
+
+Never display statistical confidence as a guaranteed
+probability of profit.
+
+If reliable calibration is unavailable, display:
+
+"Insufficient validated data"
+
+==================================================
+13. PAYOUT AND EXPECTED VALUE ENGINE
+==================================================
+
+Do not optimize only for win rate.
+
+Calculate expected value using the actual payout
+available at decision time.
+
+For a unit stake, when a losing trade loses one unit
+and a draw refunds the stake:
+
+EV = (P_win * Net_Payout_Ratio) - P_loss
+
+Example:
+
+Net payout: 80%
+Win probability: 60%
+Loss probability: 40%
+
+EV = (0.60 * 0.80) - 0.40
+EV = 0.08 units
+
+For no-draw situations:
+
+Break-even win rate = 1 / (1 + Net_Payout_Ratio)
+
+At 80% payout, break-even win rate is approximately
+55.56%.
+
+Use actual settlement, refund, fee and payout rules
+where available.
+
+If payout is unknown, mark expected value as UNKNOWN.
+
+Reject or abstain from AI-driven live recommendations
+when expected value cannot be evaluated reliably.
+
+Consider statistical uncertainty before accepting
+positive expected value.
+
+Do not assume historical positive EV guarantees
+future positive EV.
+
+==================================================
+14. SMART MISTAKE PREVENTION ENGINE
+==================================================
+
+Detect repeated failure patterns.
+
+Examples:
+
+- BUY signals during strong bearish momentum.
+- SELL signals near confirmed bullish breakouts.
+- Reversal signals without confirmation.
+- Signals generated using incomplete candles.
+- Signals during stale price feeds.
+- Signals with conflicting indicators.
+- Signals in unstable market regimes.
+- Historically unreliable expiry selections.
+
+When a similar situation appears again:
+
+1. Retrieve relevant historical mistakes.
+2. Evaluate current market evidence.
+3. Check knowledge validation status.
+4. Recalculate decision probabilities.
+5. Apply additional confirmation requirements.
+6. Reduce confidence if statistically justified.
+7. Choose NO TRADE when evidence is insufficient.
+8. Consider alternative direction only when
+   independently supported.
+
+Do not add permanent blacklist rules from isolated
+losses.
+
+Allow historical mistakes to expire or be re-evaluated
+as market behavior changes.
+
+==================================================
+15. BACKTESTING AND LEARNING VALIDATION
+==================================================
+
+Every candidate knowledge rule and model must be
+validated before production activation.
+
+Implement:
+
+- Chronological train/test separation.
+- Walk-forward validation.
+- Out-of-sample testing.
+- Historical signal replay.
+- Shadow testing.
+- Forward paper testing.
+- Baseline comparison.
+- Statistical uncertainty estimation.
+- Market-specific performance evaluation.
+- Regime-specific performance evaluation.
+- Drift analysis.
+
+Prevent:
+
+- Look-ahead bias.
+- Future data leakage.
+- Survivorship bias.
+- Selection bias.
+- Overfitting.
+- Duplicate trade counting.
+- Training on invalid outcomes.
+- Artificially inflated win rates.
+- Overlapping-label leakage.
+
+Use time-based purging or embargo where needed.
+
+Do not randomly shuffle financial time-series data
+for final validation.
+
+Do not activate candidate knowledge based only on
+training accuracy.
+
+Promotion requirements must be configurable and
+include sufficient independent evidence.
+
+Compare:
+
+- Existing baseline.
+- Candidate model.
+- Active AI model.
+
+Report:
+
+- Win rate.
+- Expected value.
+- Signal coverage.
+- Number of signals.
+- Number of skipped signals.
+- Maximum drawdown.
+- Maximum losing streak.
+- Calibration quality.
+- Stability across periods.
+- Performance by market type.
+- Performance by timeframe.
+- Worst-performing regime.
+
+Evaluate improvements together with signal coverage.
+
+A system that generates almost no signals must not
+be considered superior only because its win rate
+is higher.
+
+==================================================
+16. CONTINUOUS LEARNING AND DRIFT DETECTION
+==================================================
+
+Implement continuous data collection and scheduled
+learning jobs.
+
+Separate learning into:
+
+A. After every completed signal:
+
+- Save verified result.
+- Save analysis.
+- Update research statistics.
+- Update model monitoring.
+- Create candidate knowledge if appropriate.
+
+B. Scheduled batch learning:
+
+- Recalculate historical pattern statistics.
+- Evaluate strategy reliability.
+- Train candidate models when justified.
+- Re-evaluate old knowledge.
+- Identify market behavior changes.
+
+C. Scheduled validation:
+
+- Backtest candidate models.
+- Run shadow comparisons.
+- Evaluate forward-testing results.
+- Produce a promotion or rejection recommendation.
+
+Implement concept drift detection.
+
+Monitor:
+
+- Feature distribution changes.
+- Prediction distribution changes.
+- Market volatility changes.
+- Win-rate deterioration.
+- Expected-value deterioration.
+- Calibration deterioration.
+- Data quality deterioration.
+
+When significant drift is detected:
+
+- Reduce reliance on outdated knowledge.
+- Suspend unreliable knowledge.
+- Trigger candidate retraining.
+- Notify the administrator.
+- Fall back to a validated baseline or NO TRADE.
+
+Never automatically assume recent trades are always
+more reliable than older trades.
+
+Use validated recency weighting.
+
+==================================================
+17. AI KNOWLEDGE & USE SETTINGS
+==================================================
+
+Create a dedicated frontend page named:
+
+"AI Knowledge & Self Learning"
+
+Provide independent settings for:
+
+1. Enable Self Learning.
+2. Enable Trade Memory.
+3. Enable WIN Analysis.
+4. Enable LOSS Analysis.
+5. Enable Historical Pattern Matching.
+6. Enable AI Knowledge Usage.
+7. Enable Adaptive Strategy Weighting.
+8. Enable Mistake Prevention.
+9. Enable Market Regime Detection.
+10. Enable Confidence Calibration.
+11. Enable Counterfactual Analysis.
+12. Enable Shadow Testing.
+13. Enable Automatic Candidate Training.
+14. Enable Manual Model Approval.
+15. Enable Drift Detection.
+16. Enable Automatic Safety Rollback.
+17. Enable AI Explanation.
+18. Enable NO TRADE Decisions.
+
+Provide separate operating modes:
+
+MODE 0: OFF
+- Preserve existing signal behavior.
+- Do not apply AI knowledge.
+
+MODE 1: LEARNING ONLY
+- Collect historical data.
+- Analyze signals.
+- Build candidate knowledge.
+- Do not modify existing signals.
+
+MODE 2: SHADOW MODE
+- Generate separate AI decisions.
+- Compare AI with existing signals.
+- Do not modify published signals.
+
+MODE 3: ASSISTED MODE
+- Show AI recommendations and warnings.
+- Preserve original decisions for comparison.
+- Require approval for production changes.
+
+MODE 4: VALIDATED ADAPTIVE MODE
+- Apply approved knowledge.
+- Apply validated probability adjustments.
+- Reject unreliable signals.
+- Allow NO TRADE.
+- Use validated adaptive strategies only.
+
+Default new installations to LEARNING ONLY.
+
+Do not enable production adaptive mode automatically.
+
+Keep learning and knowledge usage independent.
+
+For example:
+
+Learning ON + Knowledge Use OFF:
+The AI learns but does not influence signals.
+
+Learning OFF + Knowledge Use ON:
+The AI uses previously approved knowledge without
+training new knowledge.
+
+Learning ON + Knowledge Use ON:
+The AI learns and uses approved knowledge while
+keeping candidate knowledge isolated.
+
+Learning OFF + Knowledge Use OFF:
+Preserve original signal behavior.
+
+==================================================
+18. AI DASHBOARD AND USER INTERFACE
+==================================================
+
+Build a modern responsive dashboard matching the
+existing application design.
+
+Display:
+
+- AI learning status.
+- Current operating mode.
+- Total recorded signals.
+- Total verified outcomes.
+- Total winning signals.
+- Total losing signals.
+- Total draw results.
+- Invalid results.
+- Total skipped signals.
+- Historical win rate.
+- Recent win rate.
+- Expected value.
+- Break-even win rate.
+- Active knowledge count.
+- Candidate knowledge count.
+- Rejected knowledge count.
+- Suspended knowledge count.
+- Current model version.
+- Last training time.
+- Last validation time.
+- Current drift status.
+- Data quality status.
+
+Create dashboard tabs:
+
+1. Overview.
+2. Trade Memory.
+3. WIN Analysis.
+4. LOSS Analysis.
+5. AI Knowledge Library.
+6. Learned Patterns.
+7. Repeated Mistakes.
+8. Strategy Performance.
+9. Model Performance.
+10. Backtesting.
+11. Shadow Testing.
+12. Learning Logs.
+13. AI Settings.
+14. Model Versions.
+15. Rollback History.
+
+Provide useful charts:
+
+- Win rate over time.
+- Expected value over time.
+- AI vs baseline performance.
+- Performance by market.
+- Performance by expiry.
+- Performance by strategy.
+- Performance by market regime.
+- Confidence calibration.
+- Signal rejection rate.
+- Drawdown.
+- Common loss reasons.
+
+Clearly distinguish real, simulated, backtested and
+shadow-tested results.
+
+Never display fake AI learning progress, fake accuracy,
+fake knowledge counts or hardcoded statistics.
+
+All dashboard values must come from actual stored data.
+
+==================================================
+19. SIGNAL EXPLANATION SYSTEM
+==================================================
+
+Every AI-assisted signal should include an expandable
+section named:
+
+"Why AI Selected This Signal"
+
+Display:
+
+- Original strategy signal.
+- Final AI decision.
+- Current market regime.
+- Relevant historical patterns.
+- Number of matching historical samples.
+- Validated historical performance.
+- Current confirmation conditions.
+- Applied knowledge rules.
+- Previous similar mistakes.
+- Risk warnings.
+- Calibrated probability if available.
+- Expected value if available.
+- Reason for changing or rejecting the signal.
+
+Example research output:
+
+Original Signal: BUY
+AI Decision: NO TRADE
+
+Reasons:
+- Strong bearish momentum.
+- Missing reversal confirmation.
+- Similar historical BUY setups underperformed.
+- Current probability does not meet validated
+  acceptance criteria.
+
+Use structured, evidence-based explanations.
+
+Do not generate fabricated reasons or unsupported
+claims.
+
+Support Bengali and English explanations if the
+existing application supports localization.
+
+==================================================
+20. DATABASE ARCHITECTURE
+==================================================
+
+Inspect the existing database before adding tables.
+
+Create or adapt suitable models for:
+
+- ai_signal_snapshots
+- ai_signal_results
+- ai_market_contexts
+- ai_trade_analysis
+- ai_pattern_statistics
+- ai_knowledge_base
+- ai_knowledge_versions
+- ai_strategy_performance
+- ai_model_versions
+- ai_model_metrics
+- ai_training_jobs
+- ai_validation_runs
+- ai_shadow_predictions
+- ai_counterfactual_results
+- ai_drift_events
+- ai_learning_logs
+- ai_settings
+- ai_audit_logs
+
+Requirements:
+
+- Safe migrations.
+- Appropriate foreign keys.
+- Unique constraints.
+- Idempotent processing.
+- Indexed historical queries.
+- Timestamp consistency.
+- UTC storage.
+- Data retention configuration.
+- User and strategy isolation.
+- Audit history.
+- Efficient candle storage.
+- No destructive changes to existing data.
+
+Use existing infrastructure wherever possible.
+
+==================================================
+21. BACKEND API INTEGRATION
+==================================================
+
+Implement authenticated API endpoints compatible
+with the existing backend conventions.
+
+Required functionality:
+
+- Get AI dashboard summary.
+- Get learning status.
+- Update AI settings.
+- Get trade memory.
+- Get individual analysis.
+- Get historical patterns.
+- Get knowledge records.
+- Get strategy performance.
+- Get model performance.
+- Start a candidate training job.
+- Start a validation job.
+- Get training job status.
+- Compare model versions.
+- Approve validated knowledge.
+- Reject candidate knowledge.
+- Suspend active knowledge.
+- Roll back a model.
+- Get learning logs.
+- Get drift reports.
+
+Protect administrative model actions with existing
+authorization controls.
+
+Do not expose secret credentials or private
+authentication data.
+
+All sensitive operations must generate audit logs.
+
+==================================================
+22. PERFORMANCE AND FAIL-SAFE REQUIREMENTS
+==================================================
+
+The AI learning system must not block or delay the
+existing live market data service unnecessarily.
+
+Use suitable background workers, queues and scheduled
+jobs supported by the current architecture.
+
+Requirements:
+
+- Non-blocking result evaluation.
+- Background model training.
+- Cached approved knowledge.
+- Efficient historical pattern retrieval.
+- Configurable inference timeout.
+- Model health monitoring.
+- Safe database transactions.
+- Retry handling.
+- Duplicate prevention.
+- Worker recovery.
+- Structured error logging.
+
+If the learning service fails:
+
+- Do not fabricate predictions.
+- Do not publish stale AI decisions.
+- Display AI health status.
+- Preserve existing functionality according to
+  the configured operating mode.
+- Fall back to a validated baseline when safe.
+- Otherwise return NO TRADE.
+
+If market data is stale, incomplete or inconsistent,
+do not generate a new AI-assisted actionable signal.
+
+==================================================
+23. MODEL VERSIONING AND ROLLBACK
+==================================================
+
+Every model and approved knowledge set must have a
+unique version.
+
+Maintain:
+
+- Current production version.
+- Previous stable version.
+- Candidate version.
+- Validation history.
+- Deployment history.
+- Rollback history.
+
+Implement a Champion vs Challenger architecture.
+
+Champion:
+The currently approved and validated model.
+
+Challenger:
+A newly trained candidate model.
+
+The challenger must outperform or justify replacement
+of the champion using predefined out-of-sample and
+forward-testing criteria.
+
+Keep automatic production promotion disabled by default.
+
+If an active model develops significant performance,
+calibration or data integrity problems:
+
+- Suspend the affected model.
+- Restore the last validated stable version when safe.
+- Record the rollback reason.
+- Notify the administrator.
+- Preserve all historical records.
+
+==================================================
+24. TESTING AND ACCEPTANCE CRITERIA
+==================================================
+
+Create automated tests for:
+
+1. Signal snapshot creation.
+2. Entry and expiry timestamp correctness.
+3. WIN, LOSS and DRAW settlement.
+4. Missing data handling.
+5. Duplicate result prevention.
+6. Invalid candle handling.
+7. Historical pattern retrieval.
+8. Knowledge lifecycle transitions.
+9. No automatic signal reversal.
+10. No future data leakage.
+11. No production changes in learning-only mode.
+12. No published changes in shadow mode.
+13. Confidence calibration.
+14. Expected value calculations.
+15. Model version rollback.
+16. Restart persistence.
+17. Background worker recovery.
+18. AI service failure behavior.
+19. OTC and regular market isolation.
+20. Baseline vs adaptive model comparison.
+21. Authorization for administrative actions.
+22. Insufficient historical evidence handling.
+23. Correct separation of actual and simulated data.
+24. Prevention of candidate knowledge use in production.
+
+Test important scenarios:
+
+Scenario A:
+One BUY signal loses.
+Expected:
+Record the loss and investigate.
+Do not reverse future signals automatically.
+
+Scenario B:
+One SELL signal wins.
+Expected:
+Record the win.
+Do not immediately increase strategy importance.
+
+Scenario C:
+A repeated pattern shows poor performance.
+Expected:
+Create candidate knowledge.
+Require independent validation before activation.
+
+Scenario D:
+Historical data is insufficient.
+Expected:
+Report insufficient evidence.
+Do not invent confidence.
+
+Scenario E:
+AI service is unavailable.
+Expected:
+Follow configured safe fallback behavior.
+
+Scenario F:
+A newly trained model performs worse than baseline.
+Expected:
+Reject the candidate model.
+
+Scenario G:
+A market regime changes.
+Expected:
+Re-evaluate relevant knowledge and reduce reliance
+on outdated patterns when supported by evidence.
+
+==================================================
+25. IMPLEMENTATION AND DELIVERY
+==================================================
+
+Do not provide only theoretical explanations,
+pseudocode, UI mockups or a development plan.
+
+After inspecting the existing codebase, implement
+the actual working feature in the project.
+
+Work in phases:
+
+PHASE 1:
+- Existing architecture analysis.
+- Database integration.
+- Trade memory.
+- Signal snapshots.
+- Result verification.
+
+PHASE 2:
+- Post-trade analysis.
+- Pattern statistics.
+- Knowledge base.
+- Counterfactual research.
+
+PHASE 3:
+- Statistical models.
+- Probability calibration.
+- Adaptive strategy evaluation.
+- Backtesting and validation.
+
+PHASE 4:
+- Shadow mode.
+- Dashboard.
+- Settings.
+- Knowledge management.
+
+PHASE 5:
+- Approved adaptive integration.
+- Drift monitoring.
+- Versioning.
+- Rollback.
+- Automated tests.
+
+For every phase:
+
+- Implement real code.
+- Preserve existing functionality.
+- Follow existing project conventions.
+- Add required migrations.
+- Add configuration.
+- Add error handling.
+- Add automated tests.
+- Run available tests.
+- Report actual test results.
+- Report incomplete or blocked work honestly.
+
+At completion provide:
+
+1. Architecture summary.
+2. Modified files.
+3. Newly created files.
+4. Database migration instructions.
+5. Required dependencies.
+6. Required environment variables.
+7. API documentation.
+8. Background worker configuration.
+9. Training and validation instructions.
+10. Dashboard usage instructions.
+11. Automated test results.
+12. Deployment instructions.
+13. Rollback instructions.
+14. Known limitations.
+
+FINAL NON-NEGOTIABLE RULES:
+
+- No fake learning.
+- No fake AI accuracy.
+- No hardcoded win rates.
+- No fake dashboard data.
+- No blind signal reversal.
+- No guaranteed profit claims.
+- No look-ahead bias.
+- No production learning from a single result.
+- No unvalidated model deployment.
+- No automatic trade execution.
+- No martingale or loss-recovery logic.
+- No unnecessary replacement of existing services.
+- No fabricated market data.
+- No changes to existing authentication behavior
+  without a justified requirement.
+
+Build a real, persistent, measurable, explainable,
+evidence-based and continuously evaluated AI
+Knowledge & Self-Learning system.

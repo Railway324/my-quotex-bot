@@ -22,7 +22,20 @@ export interface BankrollConfig {
   sessionWins: number;
   sessionLosses: number;
   stopReason: BankrollStopReason;
+  sessionEpochMs?: number; // Separates each refreshed session so old trades never affect a new session
   lastUpdatedAtMs: number;
+}
+
+export interface AiStakeCandidateContext
+  extends Pick<RankedOtcCandidate, 'symbol' | 'marketName' | 'accuracyScore' | 'payout' | 'setupType'> {
+  rawConfidence?: number;
+  sequenceMatched?: boolean;
+  volatilityRegime?: string;
+  snrZone?: string;
+  structureTrend?: string;
+  blueprintAlignedGroups?: number;
+  blueprintConflictScore?: number;
+  blueprintScore?: number;
 }
 
 export interface AiStakeDecision {
@@ -30,6 +43,7 @@ export interface AiStakeDecision {
   mtgStakeAmount: number;
   worstCaseRisk: number;
   riskPct: number;
+  convictionPct: number;
   tier: StakeGrowthTier;
   tierLabel: string;
   rationale: string;
@@ -59,6 +73,7 @@ function roundSignedMoney(value: number): number {
 }
 
 export function createDefaultBankrollConfig(): BankrollConfig {
+  const now = Date.now();
   return {
     balance: 20,
     targetProfit: 10,
@@ -69,7 +84,7 @@ export function createDefaultBankrollConfig(): BankrollConfig {
     sessionWins: 0,
     sessionLosses: 0,
     stopReason: 'NONE',
-    lastUpdatedAtMs: Date.now(),
+    lastUpdatedAtMs: now,
   };
 }
 
@@ -121,6 +136,10 @@ export function normalizeBankrollConfig(raw: unknown): BankrollConfig {
         ? Math.floor(r.sessionLosses)
         : 0,
     stopReason,
+    sessionEpochMs:
+      typeof r.sessionEpochMs === 'number' && Number.isFinite(r.sessionEpochMs)
+        ? r.sessionEpochMs
+        : undefined,
     lastUpdatedAtMs:
       typeof r.lastUpdatedAtMs === 'number' && Number.isFinite(r.lastUpdatedAtMs)
         ? r.lastUpdatedAtMs
@@ -138,6 +157,27 @@ export function startBankrollSession(cfg: BankrollConfig, nowMs = Date.now()): B
     sessionWins: 0,
     sessionLosses: 0,
     stopReason: norm.balance < MIN_TRADE_STAKE ? 'INSUFFICIENT_BALANCE' : 'NONE',
+    sessionEpochMs: norm.sessionEpochMs,
+    lastUpdatedAtMs: nowMs,
+  };
+}
+
+/**
+ * Completely wipes Balance, Target Profit, SL, and active session counters
+ * so the user can configure an independent account/session with zero link to prior runs.
+ */
+export function resetBankrollFreshSession(nowMs = Date.now()): BankrollConfig {
+  return {
+    balance: 0,
+    targetProfit: 0,
+    stopLoss: 0,
+    sessionStartBalance: null,
+    sessionPnl: 0,
+    sessionTrades: 0,
+    sessionWins: 0,
+    sessionLosses: 0,
+    stopReason: 'NONE',
+    sessionEpochMs: nowMs,
     lastUpdatedAtMs: nowMs,
   };
 }
@@ -167,7 +207,7 @@ export function getBankrollSessionStatus(raw: BankrollConfig): BankrollSessionSt
     stopReason = 'TARGET_REACHED';
   } else if (stopLoss > 0 && lossUsed >= stopLoss - 0.005) {
     stopReason = 'STOP_LOSS_HIT';
-  } else if (cfg.balance < MIN_TRADE_STAKE) {
+  } else if (cfg.balance < MIN_TRADE_STAKE && (cfg.balance > 0 || cfg.sessionTrades > 0)) {
     stopReason = 'INSUFFICIENT_BALANCE';
   } else if (cfg.stopReason !== 'NONE' && cfg.sessionTrades > 0) {
     stopReason = cfg.stopReason;
@@ -189,12 +229,13 @@ export function getBankrollSessionStatus(raw: BankrollConfig): BankrollSessionSt
 
 /**
  * Self-learning AI Money Management & Stake Sizing Engine.
- * Enforces strict $1.00 minimum per signal, protects Stop Loss headroom,
- * scales gradually during compounding growth, and drops to $1 survival on drawdowns.
+ * Evaluates Balance, Remaining Target Profit, Market Quality, Pair Knowledge,
+ * and Signal Certainty so high-conviction setups can scale up meaningfully
+ * while enforcing $1 minimum & strict Stop Loss capital protection.
  */
 export function computeAiTradeStake(input: {
   bankroll: BankrollConfig;
-  candidate?: Pick<RankedOtcCandidate, 'symbol' | 'marketName' | 'accuracyScore' | 'payout' | 'setupType'> | null;
+  candidate?: AiStakeCandidateContext | null;
   mtgEnabled: boolean;
   aiKnowledge?: PersistentAiKnowledgeState | null;
 }): AiStakeDecision {
@@ -208,10 +249,13 @@ export function computeAiTradeStake(input: {
       mtgStakeAmount: 0,
       worstCaseRisk: 0,
       riskPct: 0,
+      convictionPct: 0,
       tier: 'BASE_MIN',
-      tierLabel: 'Stopped',
+      tierLabel: cfg.balance === 0 && cfg.sessionTrades === 0 ? 'Set Balance' : 'Stopped',
       rationale:
-        status.stopReason === 'TARGET_REACHED'
+        cfg.balance === 0 && cfg.sessionTrades === 0
+          ? 'Enter new Balance, Target (TP) & SL to activate AI stake sizing.'
+          : status.stopReason === 'TARGET_REACHED'
           ? 'Target Profit completed — trading halted.'
           : status.stopReason === 'STOP_LOSS_HIT'
           ? 'Stop Loss limit reached — capital protected.'
@@ -224,7 +268,7 @@ export function computeAiTradeStake(input: {
       ? knowledge.moneyManagement.optimalRiskPct
       : 3.5;
 
-  const accuracy = input.candidate?.accuracyScore ?? 76;
+  const accuracy = Math.max(50, Math.min(99, input.candidate?.accuracyScore ?? 76));
   const payout = input.candidate?.payout ?? 82;
   const payoutRatio = Math.max(0.5, payout / 100);
   const symProf = input.candidate?.symbol ? knowledge?.symbolProfiles?.[input.candidate.symbol] : undefined;
@@ -232,7 +276,61 @@ export function computeAiTradeStake(input: {
   const globalStreak = knowledge?.currentStreak ?? 0;
   const globalWinRate = knowledge?.totalVerified && knowledge.totalVerified >= 5 ? knowledge.winRate : 60;
 
-  // Determine risk budget based on compounding vs drawdown protection
+  // 1. Signal Certainty (0..1) from accuracy, pattern confluence & multi-group agreement
+  let certainty = Math.max(0, Math.min(1, (accuracy - 68) / 26));
+  if (input.candidate?.sequenceMatched) certainty += 0.08;
+  if (
+    typeof input.candidate?.blueprintAlignedGroups === 'number' &&
+    input.candidate.blueprintAlignedGroups >= 4 &&
+    (input.candidate.blueprintConflictScore ?? 0) <= 0.15
+  ) {
+    certainty += 0.08;
+  } else if (
+    typeof input.candidate?.blueprintAlignedGroups === 'number' &&
+    input.candidate.blueprintAlignedGroups <= 1
+  ) {
+    certainty -= 0.08;
+  }
+  if ((input.candidate?.blueprintConflictScore ?? 0) >= 0.3) {
+    certainty -= 0.12;
+  }
+  certainty = Math.max(0.05, Math.min(0.99, certainty));
+
+  // 2. Market Edge Multiplier from payout, trend/zone quality, volatility & pair track record
+  let marketDelta = 0;
+  if (payout >= 88) marketDelta += 0.08;
+  else if (payout >= 82) marketDelta += 0.03;
+  else if (payout < 78) marketDelta -= 0.08;
+
+  if (input.candidate?.structureTrend === 'RANGING') marketDelta -= 0.08;
+  else if (input.candidate?.structureTrend) marketDelta += 0.06;
+
+  if (input.candidate?.snrZone === 'MID_RANGE') marketDelta -= 0.08;
+  else if (input.candidate?.snrZone) marketDelta += 0.04;
+
+  if (input.candidate?.volatilityRegime === 'HIGH') marketDelta -= 0.25;
+  else if (input.candidate?.volatilityRegime === 'HEALTHY') marketDelta += 0.06;
+
+  if (pairResolved >= 2 && symProf) {
+    if (symProf.winRate >= 72) marketDelta += 0.14;
+    else if (symProf.winRate >= 58) marketDelta += 0.05;
+    else if (symProf.winRate < 48) marketDelta -= 0.2;
+  }
+  if (globalStreak >= 3) marketDelta += 0.1;
+  else if (globalStreak >= 1) marketDelta += 0.04;
+  else if (globalStreak <= -1) marketDelta -= 0.16;
+
+  const marketEdge = Math.max(0.65, Math.min(1.35, 1 + marketDelta));
+  const convictionScore = Math.max(0, Math.min(1.25, certainty * marketEdge));
+  const convictionPct = Math.round(certainty * 100);
+
+  // 3. Target Profit Appetite: scales pace intelligently toward remaining TP
+  const targetBasis = cfg.targetProfit > 0 ? Math.max(0, status.remainingTarget) : cfg.balance * 0.25;
+  const targetRatio = targetBasis / Math.max(1, cfg.balance);
+  const targetUrgency =
+    targetRatio >= 0.75 ? 1.35 : targetRatio >= 0.35 ? 1.15 : targetRatio >= 0.15 ? 1.0 : 0.85;
+
+  // 4. Risk Percentage & Tier Selection
   let effectiveRiskPct = learnedRiskPct;
   let tier: StakeGrowthTier = 'BASE_MIN';
   let tierLabel = 'Capital Guard ($1 Base)';
@@ -241,30 +339,33 @@ export function computeAiTradeStake(input: {
   const inDrawdown = globalStreak <= -1 || cfg.sessionPnl < -0.5;
   const strongCompound =
     !inDrawdown &&
-    globalWinRate >= 64 &&
-    globalStreak >= 2 &&
-    accuracy >= 82 &&
-    (pairResolved < 2 || (symProf?.winRate ?? 0) >= 60);
+    (convictionScore >= 0.74 ||
+      (globalWinRate >= 64 &&
+        globalStreak >= 2 &&
+        accuracy >= 82 &&
+        (pairResolved < 2 || (symProf?.winRate ?? 0) >= 60)));
 
   if (inDrawdown) {
-    effectiveRiskPct = Math.min(learnedRiskPct, 2.2);
+    effectiveRiskPct = Math.min(learnedRiskPct, 2.4);
     tier = 'BASE_MIN';
     tierLabel = 'Drawdown Guard';
-    reasons.push('Drawdown recovery -> safe minimum risk');
+    reasons.push('Drawdown protection -> conservative risk');
   } else if (strongCompound) {
-    effectiveRiskPct = Math.min(5.5, learnedRiskPct * 1.3);
+    effectiveRiskPct = Math.min(20, Math.max(learnedRiskPct * 1.4, (7.5 + convictionScore * 9) * targetUrgency));
     tier = 'CONVICTION_HIGH';
     tierLabel = 'High-Conviction Compound';
-    reasons.push(`${globalStreak}W streak & ${Math.round(accuracy)}% confluence`);
-  } else if (cfg.balance >= 40 && globalWinRate >= 56 && accuracy >= 76) {
+    reasons.push(`${convictionPct}% sure · clean market edge`);
+  } else if (convictionScore >= 0.45 && (cfg.balance >= 25 || targetRatio >= 0.35)) {
+    effectiveRiskPct = Math.min(11, Math.max(learnedRiskPct, (4.2 + convictionScore * 4.8) * targetUrgency));
     tier = 'SCALED_MEDIUM';
-    tierLabel = 'Steady Growth';
-    reasons.push(`${effectiveRiskPct.toFixed(1)}% steady account compounding`);
+    tierLabel = 'Target-Paced Growth';
+    reasons.push(`${convictionPct}% setup · ${effectiveRiskPct.toFixed(1)}% TP pace`);
   } else {
+    effectiveRiskPct = Math.max(2.5, Math.min(learnedRiskPct, 4.0));
     reasons.push('Steady 1-unit account builder');
   }
 
-  // Account risk ceiling (when MTG is active, 1st entry + MTG ~ 3.2x stake; scale first stake conservatively)
+  // Account risk ceiling (when MTG is active, reserve room for recovery inside remaining SL)
   const mtgTotalFactor = input.mtgEnabled ? 1 + MTG_STAKE_MULTIPLIER : 1;
   const maxSafeBudget =
     status.remainingSl !== null
@@ -273,7 +374,7 @@ export function computeAiTradeStake(input: {
 
   const targetRiskDollars = (cfg.balance * effectiveRiskPct) / 100;
   let rawStake = input.mtgEnabled
-    ? targetRiskDollars / 1.8
+    ? targetRiskDollars / (tier === 'CONVICTION_HIGH' ? 1.5 : 1.75)
     : targetRiskDollars;
 
   // Target-Finish optimization: if close to completing target profit, size neatly to hit TP without over-risking
@@ -286,7 +387,7 @@ export function computeAiTradeStake(input: {
     }
   }
 
-  // Cap primary stake so worst-case (stake + MTG) stays inside SL headroom & balance when possible
+  // Cap primary stake so worst-case (stake + MTG) respects remaining SL headroom & balance
   const maxStakeWithinBudget = input.mtgEnabled
     ? Math.max(MIN_TRADE_STAKE, Math.floor(maxSafeBudget / mtgTotalFactor))
     : Math.max(MIN_TRADE_STAKE, Math.floor(maxSafeBudget));
@@ -314,7 +415,6 @@ export function computeAiTradeStake(input: {
         MIN_TRADE_STAKE,
         Math.min(recoveryIdeal, Math.max(MIN_TRADE_STAKE, allowedMtgCap))
       );
-      // Never exceed remaining account balance
       if (mtgStakeAmount > remainingAfterEntry) {
         mtgStakeAmount = Math.floor(remainingAfterEntry);
       }
@@ -329,6 +429,7 @@ export function computeAiTradeStake(input: {
     mtgStakeAmount,
     worstCaseRisk,
     riskPct,
+    convictionPct,
     tier,
     tierLabel,
     rationale: `${tierLabel}: $${stakeAmount.toFixed(0)} entry${
@@ -350,10 +451,23 @@ export function settleBankrollAfterSignal(
     | 'stakeAmount'
     | 'mtgStakeAmount'
     | 'resultUnverified'
-  >,
+  > & { createdAtMs?: number },
   nowMs = Date.now()
 ): { bankroll: BankrollConfig; tradePnl: number; stopReason: BankrollStopReason } {
   const cfg = normalizeBankrollConfig(rawBankroll);
+  // Ignore settlements from signals belonging to an older bankroll session before Refresh
+  if (
+    typeof cfg.sessionEpochMs === 'number' &&
+    typeof signal.createdAtMs === 'number' &&
+    signal.createdAtMs < cfg.sessionEpochMs
+  ) {
+    return {
+      bankroll: cfg,
+      tradePnl: 0,
+      stopReason: getBankrollSessionStatus(cfg).stopReason,
+    };
+  }
+
   if (signal.finalOutcome === 'PENDING' || signal.resultUnverified) {
     return {
       bankroll: cfg,

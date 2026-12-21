@@ -462,5 +462,74 @@ test('AI Knowledge 15m cooldown anchors strictly to lastLossAtMs so new wins nev
   assert.equal(plan.avoid, false);
 });
 
+test('GlobalTrapGuard applies loss fix learned on one market across ALL markets and survives merge', () => {
+  const t0 = 1_700_050_000_000;
+  const snrLoss = (id: string, symbol: string, marketName: string, ts: number): SavedOtcSignal => ({
+    id,
+    symbol,
+    marketName,
+    marketType: 'OTC',
+    direction: 'PUT',
+    entryTimeSec: Math.floor(ts / 1000),
+    mtgTimeSec: Math.floor(ts / 1000) + 60,
+    expiryTimeSec: Math.floor(ts / 1000) + 60,
+    entryPrice: 1.08,
+    exitPrice: 1.082,
+    mtgExitPrice: null,
+    confidence: 78,
+    accuracyScore: 80,
+    payout: 86,
+    mode: 'AUTO_AI',
+    trendLabel: 'RANGING',
+    reason: 'Resistance bounce',
+    confirmations: [],
+    setupType: 'REVERSAL',
+    snrZone: 'AT_RESISTANCE',
+    trendContext: 'RANGING',
+    volatilityRegime: 'HEALTHY',
+    directOutcome: 'LOSS',
+    mtgOutcome: 'LOSS',
+    finalOutcome: 'LOSS',
+    netPnl: -3.2,
+    mtgEnabled: true,
+    createdAtMs: ts - 60_000,
+    settledAtMs: ts,
+  });
 
+  let state = createInitialAiKnowledgeState();
+  state = learnFromSettledSignal(state, snrLoss('lin-1', 'LINUSD_otc', 'Chainlink (OTC)', t0));
 
+  // Unrelated pair EURCHF_otc (zero losses of its own!) must be blocked globally within 15m for AT_RESISTANCE breakthrough risk
+  const otherPairDuringCooldown = evaluateAiKnowledgePlan(state, {
+    symbol: 'EURCHF_otc',
+    setupType: 'TREND_CONTINUATION',
+    snrZone: 'AT_RESISTANCE',
+    trendContext: 'BULLISH',
+    nowMs: t0 + 5 * 60_000,
+  });
+  assert.equal(otherPairDuringCooldown.avoid, true);
+  assert.ok(otherPairDuringCooldown.avoidReason?.includes('Global all-market fix'));
+  assert.ok(otherPairDuringCooldown.scoreDelta < -10);
+
+  // Record a second global SNR_BREAKTHROUGH loss on EURCHF_otc -> after 15m expiry, AUDCAD_otc still gets lasting global tightening penalty
+  state = learnFromSettledSignal(state, snrLoss('chf-2', 'EURCHF_otc', 'EUR/CHF (OTC)', t0 + 60_000));
+  const afterExpiry = evaluateAiKnowledgePlan(state, {
+    symbol: 'AUDCAD_otc',
+    setupType: 'TREND_CONTINUATION',
+    snrZone: 'AT_RESISTANCE',
+    trendContext: 'BULLISH',
+    nowMs: t0 + WEAK_TRAP_EXPIRY_MS + 5 * 60_000,
+  });
+  assert.equal(afterExpiry.avoid, false);
+  assert.ok(afterExpiry.scoreDelta <= -6);
+
+  // Global guard survives lossless merge and surfaces in insights
+  const merged = mergeAiKnowledgeStates(createInitialAiKnowledgeState(), state);
+  const insights = getAiKnowledgeInsights(merged, t0 + 5 * 60_000);
+  const guard = insights.globalFixes.find((g) => g.key === 'SNR_BREAKTHROUGH::AT_RESISTANCE');
+  assert.ok(guard);
+  assert.equal(guard.lossCount, 2);
+  assert.equal(guard.affectedCount, 2);
+  assert.equal(guard.cooldownActive, true);
+  assert.ok(state.recentLossLessons[0].correctiveAction.includes('ALL markets'));
+});

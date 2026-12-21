@@ -5,12 +5,19 @@ import type { Duplex } from 'stream';
 import type { Express, Request, Response } from 'express';
 import WebSocket, { WebSocketServer } from 'ws';
 import {
+  HTF_TIMEFRAME_SPECS,
+  MTF_TIMEFRAME_SPECS,
+  type MtfTimeframeStatus,
   PYQUOTEX_SUPPORTED_PERIODS,
   type PyQuotexMarketType,
+  aggregateCandlesToTimeframe,
   buildMultiTimeframeFromValidated,
   getDefaultPyQuotexMarketLists,
+  getMtfSpecByPeriod,
+  getTargetCandlesForPeriod,
   isValidPyQuotexPeriod,
   normalizePyQuotexCandles,
+  selectBestMtfCandles,
   toEngineCandlesFromPyQuotex,
   toPyQuotexSymbolInfo,
   validatePyQuotexDataset,
@@ -25,9 +32,13 @@ import {
 import type { PyQuotexMarketItem } from '../engine/pyquotex.ts';
 import { registerPyQuotexSniper } from './pyquotexSniper.ts';
 import { registerOtcQuantRoutes } from './otcQuantRoutes.ts';
+import { determineTrend } from '../engine/indicators.ts';
 import { analyzeOtcMarket } from '../engine/strategies.ts';
 import { evaluateEnhancedOtcConfluence } from '../engine/otcCandlePatterns.ts';
 import { evaluateOtcBlueprintSnapshot } from '../engine/otcBlueprintEngine.ts';
+import { evaluateOtcSignalContract } from '../engine/otcSignalEvaluator.ts';
+import type { Candle, TrendState } from '../engine/types.ts';
+import { getSharedAiKnowledgeSnapshot } from './aiKnowledgeRoutes.ts';
 
 const REQUEST_TIMEOUT_MS = 12_000;
 const HISTORY_TIMEOUT_MS = 28_000;
@@ -169,7 +180,13 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
 
   const backfillInFlightKeys = new Set<string>();
   const historyInitialTried = new Set<string>();
-  const backfillQueue: Array<{ symbol: string; marketType: PyQuotexMarketType; period: number; cacheKey: string }> = [];
+  const backfillQueue: Array<{
+    symbol: string;
+    marketType: PyQuotexMarketType;
+    period: number;
+    cacheKey: string;
+    refreshOnly?: boolean;
+  }> = [];
   let backfillTimer: ReturnType<typeof setTimeout> | null = null;
   const shortHistoryRetryAfter = new Map<string, number>();
   const inFlightMerged = new Map<
@@ -241,6 +258,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     });
     const latest = merged.length > 0 ? merged[merged.length - 1] : null;
     const structure = analyzeMarketStructure(merged, { swingSpan: 2 });
+    const targetForPeriod = getTargetCandlesForPeriod(period);
     return {
       ok: true as const,
       status: 200,
@@ -258,8 +276,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         structure,
         receivedAtTimestamp: recvMs,
         mergedHistory: merged.length > recentLen,
-        targetCandles: TARGET_CHART_CANDLES,
-        historyComplete: merged.length >= TARGET_CHART_CANDLES,
+        targetCandles: targetForPeriod,
+        historyComplete: merged.length >= targetForPeriod,
         historyBackfilling: backfillInFlightKeys.has(`${symbol}:${marketType}:${period}`),
       },
     };
@@ -281,28 +299,46 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       }
       const nowMs = Date.now();
       let pickedIdx = -1;
-      for (let i = 0; i < backfillQueue.length; i += 1) {
-        const item = backfillQueue[i];
-        const cached = historyCache.get(item.cacheKey);
-        if (cached && cached.candles.length >= TARGET_CHART_CANDLES) {
-          backfillQueue.splice(i, 1);
-          i -= 1;
-          continue;
+      // Always pick 1m backfill ahead of higher-timeframe warm-up so live chart history stays first priority.
+      const passOrder: Array<(period: number) => boolean> = [(p) => p === 60, (p) => p > 60];
+      for (const matchesTier of passOrder) {
+        for (let i = 0; i < backfillQueue.length; i += 1) {
+          const item = backfillQueue[i];
+          if (!matchesTier(item.period)) continue;
+          const cached = historyCache.get(item.cacheKey);
+          const targetForItem = getTargetCandlesForPeriod(item.period);
+          const spec = getMtfSpecByPeriod(item.period);
+          const isStaleHtf =
+            item.period > 60 &&
+            spec !== undefined &&
+            cached !== undefined &&
+            nowMs - cached.updatedAtMs >= spec.ttlMs;
+          if (!item.refreshOnly && !isStaleHtf && cached && cached.candles.length >= targetForItem) {
+            backfillQueue.splice(i, 1);
+            i -= 1;
+            continue;
+          }
+          const retryAfter = shortHistoryRetryAfter.get(item.cacheKey) ?? 0;
+          if (nowMs < retryAfter) continue;
+          if (
+            !item.refreshOnly &&
+            cached &&
+            nowMs - cached.lastBackfillAttemptMs < BACKFILL_COOLDOWN_MS &&
+            historyInitialTried.has(item.cacheKey)
+          ) {
+            continue;
+          }
+          pickedIdx = i;
+          break;
         }
-        const retryAfter = shortHistoryRetryAfter.get(item.cacheKey) ?? 0;
-        if (nowMs < retryAfter) continue;
-        if (cached && nowMs - cached.lastBackfillAttemptMs < BACKFILL_COOLDOWN_MS && historyInitialTried.has(item.cacheKey)) {
-          continue;
-        }
-        pickedIdx = i;
-        break;
+        if (pickedIdx !== -1) break;
       }
       if (pickedIdx === -1) {
         if (backfillQueue.length > 0) pumpBackfillQueue(2_000);
         return;
       }
       const next = backfillQueue.splice(pickedIdx, 1)[0];
-      void runBackgroundBackfill(next.symbol, next.marketType, next.period);
+      void runBackgroundBackfill(next.symbol, next.marketType, next.period, Boolean(next.refreshOnly));
     }, delayMs);
   }
 
@@ -310,36 +346,58 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     symbol: string,
     marketType: PyQuotexMarketType,
     period: number,
-    front = false
+    front = false,
+    refreshOnly = false
   ): void {
     const cacheKey = `${symbol}:${marketType}:${period}`;
     const cached = historyCache.get(cacheKey);
-    if (cached && cached.candles.length >= TARGET_CHART_CANDLES) return;
+    const targetForPeriod = getTargetCandlesForPeriod(period);
+    if (!refreshOnly && cached && cached.candles.length >= targetForPeriod) return;
     if (backfillInFlightKeys.has(cacheKey)) return;
     const existingIdx = backfillQueue.findIndex((item) => item.cacheKey === cacheKey);
     if (existingIdx !== -1) {
+      if (refreshOnly) backfillQueue[existingIdx].refreshOnly = true;
       if (front && existingIdx > 0) {
         const [item] = backfillQueue.splice(existingIdx, 1);
         backfillQueue.unshift(item);
       }
     } else {
-      const entry = { symbol, marketType, period, cacheKey };
+      const entry = { symbol, marketType, period, cacheKey, refreshOnly };
       if (front) backfillQueue.unshift(entry);
       else backfillQueue.push(entry);
     }
     pumpBackfillQueue(100);
   }
 
+  function enqueueHtfWarmup(
+    symbol: string,
+    marketType: PyQuotexMarketType,
+    basePeriod: number
+  ): void {
+    const nowMs = Date.now();
+    for (const spec of HTF_TIMEFRAME_SPECS) {
+      if (spec.period === basePeriod) continue;
+      const cacheKey = `${symbol}:${marketType}:${spec.period}`;
+      const cached = historyCache.get(cacheKey);
+      if (!cached || cached.candles.length < spec.targetCandles) {
+        scheduleBackgroundBackfill(symbol, marketType, spec.period, false, false);
+      } else if (nowMs - cached.updatedAtMs >= spec.ttlMs) {
+        scheduleBackgroundBackfill(symbol, marketType, spec.period, false, true);
+      }
+    }
+  }
+
   async function runBackgroundBackfill(
     symbol: string,
     marketType: PyQuotexMarketType,
-    period: number
+    period: number,
+    refreshOnly = false
   ): Promise<void> {
     const cacheKey = `${symbol}:${marketType}:${period}`;
     if (backfillInFlightKeys.has(cacheKey)) return;
     const acquired = await acquireCandleSlot(false, 2_500);
     if (!acquired) {
-      scheduleBackgroundBackfill(symbol, marketType, period, false);
+      scheduleBackgroundBackfill(symbol, marketType, period, false, refreshOnly);
       return;
     }
 
@@ -351,25 +409,28 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     }
 
     try {
+      const targetForPeriod = getTargetCandlesForPeriod(period);
       const beforeCount = beforeCached?.candles.length ?? 0;
       const earliestSec = beforeCached && beforeCached.candles.length > 0 ? beforeCached.candles[0].time : null;
       const isInitialHistoryPass = !historyInitialTried.has(cacheKey);
       historyInitialTried.add(cacheKey);
 
+      const useTipRefresh = refreshOnly && beforeCount >= targetForPeriod;
       const histQs = new URLSearchParams({
         symbol,
         marketType,
         period: String(period),
-        limit: String(Math.min(TARGET_CHART_CANDLES + 20, MAX_CACHED_CANDLES)),
+        limit: String(useTipRefresh ? 25 : Math.min(targetForPeriod + 20, MAX_CACHED_CANDLES)),
       });
       // First pass fetches full deep history (without `before`) so both old & new Python services return max bars.
-      // Subsequent passes step strictly earlier than our earliest cached candle until reaching 300 real bars.
-      if (!isInitialHistoryPass && earliestSec !== null && beforeCount < TARGET_CHART_CANDLES) {
+      // Subsequent passes step strictly earlier than our earliest cached candle until reaching period target bars.
+      if (!useTipRefresh && !isInitialHistoryPass && earliestSec !== null && beforeCount < targetForPeriod) {
         histQs.set('before', String(Math.max(1, Math.floor(earliestSec) - 1)));
       }
 
+      const endpoint = useTipRefresh ? '/api/pyquotex/candles' : '/api/pyquotex/candles/history';
       const upstream = await proxyJson(
-        `/api/pyquotex/candles/history?${histQs.toString()}`,
+        `${endpoint}?${histQs.toString()}`,
         undefined,
         BG_HISTORY_TIMEOUT_MS
       );
@@ -398,7 +459,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       const grewHistory = merged.length > beforeCount + 1;
       if (merged.length > 0) {
         historyCache.set(cacheKey, {
-          fetchedAtMs: merged.length >= TARGET_CHART_CANDLES ? Date.now() : (curCached?.fetchedAtMs ?? Date.now()),
+          fetchedAtMs: merged.length >= targetForPeriod ? Date.now() : (curCached?.fetchedAtMs ?? Date.now()),
           updatedAtMs: Math.max(curCached?.updatedAtMs ?? 0, Date.now()),
           lastBackfillAttemptMs: grewHistory ? Date.now() - BACKFILL_COOLDOWN_MS + BACKFILL_STEP_DELAY_MS : Date.now(),
           candles: merged,
@@ -406,12 +467,12 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         });
       }
 
-      if (merged.length >= TARGET_CHART_CANDLES) {
+      if (merged.length >= targetForPeriod) {
         shortHistoryRetryAfter.delete(cacheKey);
-      } else if (grewHistory) {
-        // Keep stepping smoothly right away until we hit 300 real bars
+      } else if (grewHistory && !useTipRefresh) {
+        // Keep stepping smoothly right away until we hit target real bars for this timeframe
         shortHistoryRetryAfter.delete(cacheKey);
-        backfillQueue.push({ symbol, marketType, period, cacheKey });
+        backfillQueue.push({ symbol, marketType, period, cacheKey, refreshOnly: false });
       } else {
         shortHistoryRetryAfter.set(cacheKey, Date.now() + SHORT_HISTORY_BACKOFF_MS);
       }
@@ -499,11 +560,12 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       }
       try {
         const curCached = historyCache.get(cacheKey);
+        const targetForPeriod = getTargetCandlesForPeriod(period);
         const targetForCall = forceFresh
           ? Math.min(Math.max(requestedLimit, 20), 60)
-          : Math.max(requestedLimit, TARGET_CHART_CANDLES);
+          : Math.max(requestedLimit, targetForPeriod);
         const hasWarmAnalysisHistory = Boolean(curCached && curCached.candles.length >= 35);
-        const isShortHistory = !curCached || curCached.candles.length < TARGET_CHART_CANDLES;
+        const isShortHistory = !curCached || curCached.candles.length < targetForPeriod;
         // Fetch /candles/history directly whenever a market lacks minimal OHLC depth (<35 bars),
         // or when the caller didn't restrict to tip-only on a still-short cache.
         const useDeepHistoryRoute =
@@ -511,7 +573,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           !fast &&
           (!hasWarmAnalysisHistory || !preferTipOverHistory) &&
           isShortHistory &&
-          targetForCall >= 120;
+          targetForCall >= Math.min(120, targetForPeriod);
 
         let upstream: { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string };
         const histTimeout = options?.historyTimeoutMs ?? HISTORY_TIMEOUT_MS;
@@ -521,7 +583,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
             symbol,
             marketType,
             period: String(period),
-            limit: String(Math.min(Math.max(targetForCall, TARGET_CHART_CANDLES) + 20, MAX_CACHED_CANDLES)),
+            limit: String(Math.min(Math.max(targetForCall, targetForPeriod) + 20, MAX_CACHED_CANDLES)),
           });
           upstream = await proxyJson(
             `/api/pyquotex/candles/history?${histQs.toString()}`,
@@ -601,7 +663,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
             symbol,
             marketType,
             period: String(period),
-            limit: String(Math.min(Math.max(targetForCall, TARGET_CHART_CANDLES) + 20, MAX_CACHED_CANDLES)),
+            limit: String(Math.min(Math.max(targetForCall, targetForPeriod) + 20, MAX_CACHED_CANDLES)),
           });
           const histRecovery = await proxyJson(
             `/api/pyquotex/candles/history?${recoveryQs.toString()}`,
@@ -634,7 +696,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
 
         if (merged.length > 0) {
           historyCache.set(cacheKey, {
-            fetchedAtMs: merged.length >= TARGET_CHART_CANDLES ? Date.now() : (curCached?.fetchedAtMs ?? Date.now()),
+            fetchedAtMs: merged.length >= targetForPeriod ? Date.now() : (curCached?.fetchedAtMs ?? Date.now()),
             updatedAtMs: Date.now(),
             lastBackfillAttemptMs: useDeepHistoryRoute ? Date.now() - BACKFILL_COOLDOWN_MS + BACKFILL_STEP_DELAY_MS : (curCached?.lastBackfillAttemptMs ?? 0),
             candles: merged,
@@ -642,9 +704,9 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           });
         }
 
-        if (allowBackfill && !forceFresh && merged.length < TARGET_CHART_CANDLES) {
+        if (allowBackfill && !forceFresh && merged.length < targetForPeriod) {
           needsBackfillAfterRelease = true;
-        } else if (merged.length >= TARGET_CHART_CANDLES) {
+        } else if (merged.length >= targetForPeriod) {
           shortHistoryRetryAfter.delete(cacheKey);
         }
 
@@ -975,11 +1037,12 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const allowBackfill = !forceFresh && !explicitNoBackfill;
     const highPriority = req.query.priority === 'high';
     const fast = req.query.fast === '1' || req.query.fast === 'true';
+    const targetForPeriod = getTargetCandlesForPeriod(period);
     const upstream = await fetchMergedCandles(
       check.symbol,
       check.marketType,
       period,
-      forceFresh ? Math.max(limit, 20) : Math.max(limit, TARGET_CHART_CANDLES),
+      forceFresh ? Math.max(limit, 20) : Math.max(limit, targetForPeriod),
       { allowBackfill, forceFresh, highPriority, fast }
     );
     if (!upstream.ok) {
@@ -997,8 +1060,159 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       return;
     }
 
+    if (period === 60 && allowBackfill && !fast) {
+      enqueueHtfWarmup(check.symbol, check.marketType, 60);
+    }
+
     res.json(upstream.data);
   });
+
+  function resolveMultiTimeframeCandles(
+    symbol: string,
+    marketType: PyQuotexMarketType,
+    baseCandles: Candle[],
+    basePeriod: number,
+    nowSec: number,
+    recvMs: number,
+    enqueueWarmup = true
+  ) {
+    if (enqueueWarmup) {
+      enqueueHtfWarmup(symbol, marketType, basePeriod);
+    }
+
+    const toSimple = (c: { time: number; open: number; high: number; low: number; close: number; complete: boolean }): Candle => ({
+      time: c.time,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+      complete: c.complete,
+    });
+
+    const m1Cache = historyCache.get(`${symbol}:${marketType}:60`);
+    const m1Candles: Candle[] =
+      basePeriod === 60
+        ? baseCandles
+        : m1Cache && m1Cache.candles.length > 0
+        ? m1Cache.candles.map(toSimple)
+        : [];
+    const m1UpdatedAtMs =
+      basePeriod === 60 ? recvMs : (m1Cache?.updatedAtMs ?? null);
+
+    const resolvedMap: Record<'m1' | 'm5' | 'm15' | 'm30' | 'h1' | 'h4', Candle[]> = {
+      m1: m1Candles,
+      m5: [],
+      m15: [],
+      m30: [],
+      h1: [],
+      h4: [],
+    };
+    const mtfStatus: MtfTimeframeStatus[] = [];
+
+    for (const spec of MTF_TIMEFRAME_SPECS) {
+      if (spec.period === 60) {
+        const trend = m1Candles.length >= 10 ? determineTrend(m1Candles) : 'RANGING';
+        mtfStatus.push({
+          key: spec.key,
+          period: spec.period,
+          label: spec.label,
+          candleCount: m1Candles.length,
+          targetCandles: spec.targetCandles,
+          source: m1Candles.length > 0 ? 'PYQUOTEX_LIVE' : 'WARMING',
+          trend,
+          sufficientForTrend: m1Candles.length >= 10,
+          updatedAtMs: m1UpdatedAtMs,
+        });
+        continue;
+      }
+
+      if (spec.period === basePeriod) {
+        resolvedMap[spec.key] = baseCandles;
+        const trend = baseCandles.length >= 10 ? determineTrend(baseCandles) : 'RANGING';
+        mtfStatus.push({
+          key: spec.key,
+          period: spec.period,
+          label: spec.label,
+          candleCount: baseCandles.length,
+          targetCandles: spec.targetCandles,
+          source: baseCandles.length > 0 ? 'PYQUOTEX_LIVE' : 'WARMING',
+          trend,
+          sufficientForTrend: baseCandles.length >= 10,
+          updatedAtMs: recvMs,
+        });
+        continue;
+      }
+
+      const cached = historyCache.get(`${symbol}:${marketType}:${spec.period}`);
+      const upstreamCandles = cached ? cached.candles.map(toSimple) : [];
+      const resampledCandles =
+        m1Candles.length > 0 ? aggregateCandlesToTimeframe(m1Candles, spec.period, nowSec) : [];
+
+      const picked = selectBestMtfCandles({
+        upstreamCandles,
+        upstreamUpdatedAtMs: cached?.updatedAtMs ?? null,
+        resampledCandles,
+        resampledUpdatedAtMs: m1UpdatedAtMs,
+        minTrendBars: 10,
+      });
+
+      resolvedMap[spec.key] = picked.candles;
+      const trend = picked.candles.length >= 10 ? determineTrend(picked.candles) : 'RANGING';
+      mtfStatus.push({
+        key: spec.key,
+        period: spec.period,
+        label: spec.label,
+        candleCount: picked.candles.length,
+        targetCandles: spec.targetCandles,
+        source: picked.source,
+        trend,
+        sufficientForTrend: picked.candles.length >= 10,
+        updatedAtMs: picked.updatedAtMs,
+      });
+    }
+
+    const candlesByTf = buildMultiTimeframeFromValidated(
+      resolvedMap.m1.length > 0 ? resolvedMap.m1 : baseCandles,
+      {
+        m5: resolvedMap.m5,
+        m15: resolvedMap.m15,
+        m30: resolvedMap.m30,
+        h1: resolvedMap.h1,
+        h4: resolvedMap.h4,
+      }
+    );
+
+    const trends: Record<'1m' | '5m' | '15m' | '30m' | '1h' | '4h', TrendState> = {
+      '1m': mtfStatus.find((s) => s.key === 'm1')?.trend ?? 'RANGING',
+      '5m': mtfStatus.find((s) => s.key === 'm5')?.trend ?? 'RANGING',
+      '15m': mtfStatus.find((s) => s.key === 'm15')?.trend ?? 'RANGING',
+      '30m': mtfStatus.find((s) => s.key === 'm30')?.trend ?? 'RANGING',
+      '1h': mtfStatus.find((s) => s.key === 'h1')?.trend ?? 'RANGING',
+      '4h': mtfStatus.find((s) => s.key === 'h4')?.trend ?? 'RANGING',
+    };
+
+    const mtfSummary = {
+      totalTimeframes: MTF_TIMEFRAME_SPECS.length,
+      liveCount: mtfStatus.filter((s) => s.source === 'PYQUOTEX_LIVE').length,
+      resampledCount: mtfStatus.filter((s) => s.source === 'RESAMPLED_1M').length,
+      warmingCount: mtfStatus.filter((s) => s.source === 'WARMING').length,
+      readyForTrendCount: mtfStatus.filter((s) => s.sufficientForTrend).length,
+    };
+
+    return {
+      candlesByTf,
+      higherTimeframeCandles: {
+        m5: resolvedMap.m5,
+        m15: resolvedMap.m15,
+        m30: resolvedMap.m30,
+        h1: resolvedMap.h1,
+        h4: resolvedMap.h4,
+      },
+      trends,
+      mtfStatus,
+      mtfSummary,
+    };
+  }
 
   app.get('/api/pyquotex/price', async (req: Request, res: Response) => {
     const symbol = typeof req.query.symbol === 'string' ? req.query.symbol : '';
@@ -1203,22 +1417,19 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       return;
     }
 
+    const mtf = resolveMultiTimeframeCandles(
+      check.symbol,
+      check.marketType,
+      converted.candles,
+      period,
+      nowSec,
+      recvMs,
+      true
+    );
+
     const card = analyzeOtcMarket({
       symbolInfo: toPyQuotexSymbolInfo(check.symbol, check.marketType, converted.candles, 85),
-      candlesByTf: buildMultiTimeframeFromValidated(
-        converted.candles,
-        period === 300
-          ? { m5: converted.candles }
-          : period === 900
-          ? { m15: converted.candles }
-          : period === 1800
-          ? { m30: converted.candles }
-          : period === 3600
-          ? { h1: converted.candles }
-          : period === 14400
-          ? { h4: converted.candles }
-          : undefined
-      ),
+      candlesByTf: mtf.candlesByTf,
       delayedMinutes: 0,
       minConfidenceScore: minConfidence,
       minPayoutPct: 65,
@@ -1328,7 +1539,118 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       analysis: analysisSummary,
       patternSignal,
       blueprint,
+      mtfStatus: mtf.mtfStatus,
+      mtfSummary: mtf.mtfSummary,
     });
+  });
+
+  // Strict 27-point institutional evaluation route returning exact JSON schema (CALL / PUT / NO_TRADE)
+  app.get('/api/pyquotex/evaluate', async (req: Request, res: Response) => {
+    const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.trim() : '';
+    const marketType = parseMarketType(req.query.marketType ?? 'OTC') ?? 'OTC';
+    const period = parsePeriod(req.query.period);
+    const expiryRaw = Number(req.query.expirySeconds ?? period);
+    const expirySeconds = Number.isFinite(expiryRaw) && expiryRaw >= 30 && expiryRaw <= 14400 ? Math.floor(expiryRaw) : period;
+    const payoutRaw = req.query.payout !== undefined ? Number(req.query.payout) : null;
+    const payoutPct = payoutRaw !== null && Number.isFinite(payoutRaw) && payoutRaw > 0 ? payoutRaw : null;
+    const strictLive = String(req.query.strict ?? '0') === '1' || String(req.query.strict ?? '').toLowerCase() === 'true';
+    const minScoreRaw = Number(req.query.minScore ?? 85);
+    const minEvidenceScore = Number.isFinite(minScoreRaw) ? Math.max(50, Math.min(98, Math.floor(minScoreRaw))) : 85;
+    const uid = typeof req.query.uid === 'string' ? req.query.uid.trim() : undefined;
+    const aiKnowledge = getSharedAiKnowledgeSnapshot(uid);
+    const nowMs = Date.now();
+
+    const check = validatePyQuotexSymbolAndCategory(symbol, marketType);
+    if (!check.ok || !config.enabled || !config.serviceUrl) {
+      res.json(
+        evaluateOtcSignalContract({
+          asset: symbol || null,
+          marketType,
+          marketActive: false,
+          candles: [],
+          periodSec: period,
+          expirySeconds,
+          serverNowMs: nowMs,
+          payoutPct,
+          aiKnowledge,
+          minEvidenceScore,
+          strictLiveMode: strictLive,
+        })
+      );
+      return;
+    }
+
+    const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 320, {
+      maxAgeMs: PREVIEW_CACHE_TTL_MS,
+      preferTipOverHistory: true,
+      allowBackfill: true,
+      historyTimeoutMs: 11_000,
+    });
+
+    if (!upstream.ok) {
+      res.json(
+        evaluateOtcSignalContract({
+          asset: check.symbol,
+          marketType: check.marketType,
+          marketActive: false,
+          candles: [],
+          periodSec: period,
+          expirySeconds,
+          serverNowMs: nowMs,
+          payoutPct,
+          aiKnowledge,
+          minEvidenceScore,
+          strictLiveMode: strictLive,
+        })
+      );
+      return;
+    }
+
+    const rawCandles = Array.isArray(upstream.data.candles) ? upstream.data.candles : [];
+    const normalized = normalizePyQuotexCandles(rawCandles, period);
+    const recvMs =
+      typeof upstream.data.receivedAtTimestamp === 'number'
+        ? upstream.data.receivedAtTimestamp
+        : nowMs;
+    const latencyMs = Math.max(0, nowMs - recvMs);
+
+    const nowSec = Math.floor(nowMs / 1000);
+    const engineCandles = normalized.map((c) => ({
+      time: c.time,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+      complete: c.time + period <= nowSec,
+    }));
+
+    const mtf = resolveMultiTimeframeCandles(
+      check.symbol,
+      check.marketType,
+      engineCandles,
+      period,
+      nowSec,
+      recvMs,
+      true
+    );
+
+    const evaluation = evaluateOtcSignalContract({
+      asset: check.symbol,
+      marketType: check.marketType,
+      marketActive: Boolean(upstream.data.ok),
+      candles: engineCandles,
+      higherTimeframeCandles: mtf.higherTimeframeCandles,
+      periodSec: period,
+      expirySeconds,
+      serverNowMs: nowMs,
+      dataLatencyMs: latencyMs,
+      payoutPct,
+      aiKnowledge,
+      minEvidenceScore,
+      strictLiveMode: strictLive,
+    });
+
+    res.json(evaluation);
   });
 
   app.post('/api/pyquotex/session-cleanup', async (req: Request, res: Response) => {

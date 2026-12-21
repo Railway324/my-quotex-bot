@@ -1107,21 +1107,43 @@ export function evaluateOtcBlueprintSnapshot(input: {
   let mtfScore = 0;
   const t5 = input.trends?.['5m'];
   const t15 = input.trends?.['15m'];
-  if (t5 === 'BULLISH') mtfScore += 0.55;
-  else if (t5 === 'BEARISH') mtfScore -= 0.55;
-  if (t15 === 'BULLISH') mtfScore += 0.35;
-  else if (t15 === 'BEARISH') mtfScore -= 0.35;
+  const t30 = input.trends?.['30m'];
+  const t1h = input.trends?.['1h'];
+  const t4h = input.trends?.['4h'];
+  const htfWeights: Array<{ trend: TrendState | undefined; weight: number }> = [
+    { trend: t5, weight: 0.35 },
+    { trend: t15, weight: 0.25 },
+    { trend: t30, weight: 0.18 },
+    { trend: t1h, weight: 0.12 },
+    { trend: t4h, weight: 0.10 },
+  ];
+  for (const item of htfWeights) {
+    if (item.trend === 'BULLISH') mtfScore += item.weight;
+    else if (item.trend === 'BEARISH') mtfScore -= item.weight;
+  }
   mtfScore = Math.max(-1, Math.min(1, mtfScore));
 
+  const shortTrend = (t?: TrendState) =>
+    t === 'BULLISH' ? 'UP' : t === 'BEARISH' ? 'DN' : t === 'RANGING' ? 'RNG' : '—';
+  const availableHtfCount = [t5, t15, t30, t1h, t4h].filter(Boolean).length;
   const htfContextStatus: OtcBlueprintSnapshot['htfContextStatus'] =
-    t5 && t15 ? 'PROVISIONAL' : t5 ? 'PROVISIONAL' : 'MISSING';
+    t5 && t15 && t30 && t1h && t4h
+      ? 'CONFIRMED'
+      : availableHtfCount > 0
+      ? 'PROVISIONAL'
+      : 'MISSING';
 
   const evidenceGroups: BlueprintEvidenceGroup[] = [
     { group: 'STRUCTURE_TREND', score: Number(structScore.toFixed(2)), available: true, note: `Trend: ${trendCtx}` },
     { group: 'LOCATION_ZONE', score: Number(zoneScore.toFixed(2)), available: sr.zones.length > 0, note: smc.premiumDiscount },
     { group: 'PRICE_ACTION_CANDLE', score: Number(paScore.toFixed(2)), available: true, note: patterns[0]?.name ?? 'Candle flow' },
     { group: 'MOMENTUM_VOL', score: Number(momScore.toFixed(2)), available: true, note: `Vol: ${vol.state} (${vol.volPercentile}p)` },
-    { group: 'MTF_CONTEXT', score: Number(mtfScore.toFixed(2)), available: Boolean(t5 || t15), note: `5m:${t5 ?? '—'} 15m:${t15 ?? '—'}` },
+    {
+      group: 'MTF_CONTEXT',
+      score: Number(mtfScore.toFixed(2)),
+      available: availableHtfCount > 0,
+      note: `5m:${shortTrend(t5)} 15m:${shortTrend(t15)} 30m:${shortTrend(t30)} 1h:${shortTrend(t1h)} 4h:${shortTrend(t4h)}`,
+    },
   ];
 
   let bullWeight = 0;

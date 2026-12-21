@@ -1,5 +1,5 @@
 import React from 'react';
-import { Clock, Home, User, Zap } from 'lucide-react';
+import { Brain, Clock, Home, User, Zap } from 'lucide-react';
 import type { AppCopy } from '../../i18n/translations';
 import type { AppTab } from './types';
 
@@ -14,6 +14,7 @@ export function BottomNav({ activeTab, onChangeTab, copy, hasActiveSignal }: Bot
   const items: Array<{ id: AppTab; label: string; Icon: React.FC<{ className?: string }> }> = [
     { id: 'dashboard', label: copy.navDashboard, Icon: Home },
     { id: 'signals', label: copy.navSignals, Icon: Zap },
+    { id: 'ai', label: copy.navAiLab, Icon: Brain },
     { id: 'history', label: copy.navHistory, Icon: Clock },
     { id: 'profile', label: copy.navProfile, Icon: User },
   ];
@@ -23,7 +24,7 @@ export function BottomNav({ activeTab, onChangeTab, copy, hasActiveSignal }: Bot
       aria-label="Primary Navigation"
       className="fixed bottom-0 left-0 right-0 z-40 border-t border-slate-800/90 bg-[#080E1C]/95 backdrop-blur-md"
     >
-      <div className="max-w-4xl mx-auto grid grid-cols-4 h-[58px] px-2">
+      <div className="max-w-4xl mx-auto grid grid-cols-5 h-[58px] px-1">
         {items.map(({ id, label, Icon }) => {
           const active = activeTab === id;
           return (

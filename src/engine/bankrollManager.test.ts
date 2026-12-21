@@ -5,6 +5,7 @@ import {
   computeAiTradeStake,
   createDefaultBankrollConfig,
   getBankrollSessionStatus,
+  resetBankrollFreshSession,
   settleBankrollAfterSignal,
   startBankrollSession,
 } from './bankrollManager.ts';
@@ -190,4 +191,86 @@ test('AI stake scales up on win streaks & compounding tier and updates AI Knowle
   });
   assert.equal(decision.tier, 'CONVICTION_HIGH');
   assert.ok(decision.stakeAmount > MIN_TRADE_STAKE);
+});
+
+test('resetBankrollFreshSession clears prior session completely and ignores pre-refresh signal settlements', () => {
+  const tOld = 1_700_000_000_000;
+  const tRefresh = 1_700_000_500_000;
+  const fresh = resetBankrollFreshSession(tRefresh);
+
+  assert.equal(fresh.balance, 0);
+  assert.equal(fresh.targetProfit, 0);
+  assert.equal(fresh.stopLoss, 0);
+  assert.equal(fresh.sessionPnl, 0);
+  assert.equal(fresh.sessionTrades, 0);
+  assert.equal(fresh.stopReason, 'NONE');
+  assert.equal(getBankrollSessionStatus(fresh).stopReason, 'NONE');
+
+  // Enter brand-new balance / TP / SL
+  const newSession = startBankrollSession(
+    { ...fresh, balance: 50, targetProfit: 30, stopLoss: 15 },
+    tRefresh + 1000
+  );
+  // Pre-refresh signal settling late MUST NOT touch the refreshed session
+  const ignored = settleBankrollAfterSignal(
+    newSession,
+    makeSignal({
+      id: 'old-pre-refresh-loss',
+      finalOutcome: 'LOSS',
+      stakeAmount: 10,
+      createdAtMs: tOld,
+    })
+  );
+  assert.equal(ignored.tradePnl, 0);
+  assert.equal(ignored.bankroll.balance, 50);
+  assert.equal(ignored.bankroll.sessionTrades, 0);
+});
+
+test('AI stake dynamically sizes larger for high-surety market setups + ambitious Target Profit', () => {
+  const br = startBankrollSession({
+    ...createDefaultBankrollConfig(),
+    balance: 60,
+    targetProfit: 45,
+    stopLoss: 25,
+  });
+
+  const cautious = computeAiTradeStake({
+    bankroll: br,
+    candidate: {
+      symbol: 'GBPUSD_otc',
+      marketName: 'GBP/USD (OTC)',
+      accuracyScore: 73,
+      payout: 77,
+      setupType: 'MID_FADE',
+      structureTrend: 'RANGING',
+      snrZone: 'MID_RANGE',
+      volatilityRegime: 'HIGH',
+      blueprintAlignedGroups: 1,
+      blueprintConflictScore: 0.35,
+    },
+    mtgEnabled: false,
+  });
+
+  const highSurety = computeAiTradeStake({
+    bankroll: br,
+    candidate: {
+      symbol: 'EURUSD_otc',
+      marketName: 'EUR/USD (OTC)',
+      accuracyScore: 90,
+      payout: 90,
+      setupType: 'PULLBACK_RECLAIM',
+      sequenceMatched: true,
+      structureTrend: 'BULLISH',
+      snrZone: 'AT_SUPPORT',
+      volatilityRegime: 'HEALTHY',
+      blueprintAlignedGroups: 4,
+      blueprintConflictScore: 0.08,
+    },
+    mtgEnabled: false,
+  });
+
+  assert.equal(highSurety.tier, 'CONVICTION_HIGH');
+  assert.ok(highSurety.convictionPct > cautious.convictionPct);
+  assert.ok(highSurety.stakeAmount > cautious.stakeAmount);
+  assert.ok(highSurety.stakeAmount >= 8);
 });

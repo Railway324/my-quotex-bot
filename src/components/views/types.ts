@@ -20,14 +20,9 @@ import type {
   AiKnowledgeSyncStatus,
   PersistentAiKnowledgeState,
 } from '../../engine/aiKnowledgeEngine';
-import type {
-  AiStakeDecision,
-  BankrollConfig,
-  BankrollSessionStatus,
-} from '../../engine/bankrollManager';
 import type { AppCopy } from '../../i18n/translations';
 
-export type AppTab = 'dashboard' | 'signals' | 'history' | 'profile';
+export type AppTab = 'dashboard' | 'signals' | 'ai' | 'history' | 'profile';
 
 export interface StatusPayload {
   enabled: boolean;
@@ -96,10 +91,4 @@ export interface SharedViewContext {
   onRetrySync: () => void;
   onClearHistory: () => void;
   onRefreshSnapshots: () => void;
-  bankroll: BankrollConfig;
-  bankrollStatus: BankrollSessionStatus;
-  nextAiStake: AiStakeDecision;
-  onUpdateBankroll: (patch: { balance?: number; targetProfit?: number; stopLoss?: number }) => void;
-  onAddBankrollFunds: (amount: number) => void;
-  onResetBankrollSession: () => void;
 }

@@ -385,25 +385,40 @@ export function PyQuotexPage({ onBackToDashboard }: PyQuotexPageProps) {
             setWsStatus('OPEN');
             const tsMs = msg.receivedAtTimestamp ?? Date.now();
             setLastWsUpdateMs(tsMs);
-            if (typeof msg.currentPrice === 'number') {
-              updateLivePrice(msg.currentPrice, tsMs, selectedPeriod, msg.latestCandle?.sourceTimestamp);
-            }
             if (msg.latestCandle) {
+              const brokerCandle: PyQuotexNormalizedCandle = {
+                ...msg.latestCandle,
+                openSource: msg.latestCandle.openSource ?? 'BROKER',
+              };
               setCandleData((prev) => {
                 if (!prev) return prev;
-                const merged = mergePyQuotexCandles(prev.candles ?? [], [msg.latestCandle!], selectedPeriod, {
+                const merged = mergePyQuotexCandles(prev.candles ?? [], [brokerCandle], selectedPeriod, {
                   nowSec: Math.floor(tsMs / 1000),
-                  limit: 120,
+                  limit: 300,
                 });
+                const updated =
+                  typeof msg.currentPrice === 'number' && msg.currentPrice !== brokerCandle.close
+                    ? applyLivePriceTick(merged, msg.currentPrice, tsMs, selectedPeriod)
+                    : merged;
                 return {
                   ...prev,
-                  latestCandle: merged[merged.length - 1] ?? msg.latestCandle,
-                  currentPrice: msg.currentPrice ?? msg.latestCandle!.close,
-                  candles: merged,
-                  candleCount: merged.length,
+                  latestCandle: updated[updated.length - 1] ?? brokerCandle,
+                  currentPrice: msg.currentPrice ?? brokerCandle.close,
+                  candles: updated,
+                  candleCount: updated.length,
                   receivedAtTimestamp: tsMs,
                 };
               });
+              if (typeof msg.currentPrice === 'number') {
+                setPriceData({
+                  ok: true,
+                  price: msg.currentPrice,
+                  sourceTimestamp: brokerCandle.sourceTimestamp ?? Math.floor(tsMs / 1000),
+                  receivedAtTimestamp: tsMs,
+                });
+              }
+            } else if (typeof msg.currentPrice === 'number') {
+              updateLivePrice(msg.currentPrice, tsMs, selectedPeriod, undefined);
             }
           }
         } catch {

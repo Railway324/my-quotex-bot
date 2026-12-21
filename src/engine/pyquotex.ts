@@ -50,6 +50,7 @@ export interface PyQuotexNormalizedCandle {
   latestPrice: number;
   sourceTimestamp: number;
   receivedAtTimestamp: number; // Unix ms
+  openSource?: 'BROKER' | 'TICK_SYNTHETIC';
 }
 
 export interface PyQuotexValidationChecks {
@@ -263,6 +264,13 @@ export function normalizePyQuotexCandles(
       latestPrice: c,
       sourceTimestamp: sourceTs ?? parsedTs,
       receivedAtTimestamp: recvMs,
+      openSource:
+        item &&
+        typeof item === 'object' &&
+        !Array.isArray(item) &&
+        (item as Record<string, unknown>).openSource === 'TICK_SYNTHETIC'
+          ? 'TICK_SYNTHETIC'
+          : 'BROKER',
     });
   }
 
@@ -452,6 +460,130 @@ export function toEngineCandlesFromPyQuotex(
     complete: c.complete,
   }));
   return { ok: true, candles, validation };
+}
+
+export type MtfTimeframeKey = 'm1' | 'm5' | 'm15' | 'm30' | 'h1' | 'h4';
+export type MtfTimeframeSource = 'PYQUOTEX_LIVE' | 'RESAMPLED_1M' | 'WARMING';
+
+export interface MtfTimeframeSpec {
+  key: MtfTimeframeKey;
+  period: number;
+  label: '1m' | '5m' | '15m' | '30m' | '1h' | '4h';
+  targetCandles: number;
+  ttlMs: number;
+}
+
+export interface MtfTimeframeStatus {
+  key: MtfTimeframeKey;
+  period: number;
+  label: '1m' | '5m' | '15m' | '30m' | '1h' | '4h';
+  candleCount: number;
+  targetCandles: number;
+  source: MtfTimeframeSource;
+  trend: 'BULLISH' | 'BEARISH' | 'RANGING';
+  sufficientForTrend: boolean;
+  updatedAtMs: number | null;
+}
+
+export const MTF_TIMEFRAME_SPECS: readonly MtfTimeframeSpec[] = [
+  { key: 'm1', period: 60, label: '1m', targetCandles: 300, ttlMs: 15_000 },
+  { key: 'm5', period: 300, label: '5m', targetCandles: 120, ttlMs: 60_000 },
+  { key: 'm15', period: 900, label: '15m', targetCandles: 120, ttlMs: 180_000 },
+  { key: 'm30', period: 1800, label: '30m', targetCandles: 100, ttlMs: 300_000 },
+  { key: 'h1', period: 3600, label: '1h', targetCandles: 100, ttlMs: 600_000 },
+  { key: 'h4', period: 14400, label: '4h', targetCandles: 80, ttlMs: 1_200_000 },
+] as const;
+
+export const HTF_TIMEFRAME_SPECS: readonly MtfTimeframeSpec[] = MTF_TIMEFRAME_SPECS.filter(
+  (s) => s.period > 60
+);
+
+export function getMtfSpecByPeriod(period: number): MtfTimeframeSpec | undefined {
+  return MTF_TIMEFRAME_SPECS.find((s) => s.period === period);
+}
+
+export function getTargetCandlesForPeriod(period: number): number {
+  return getMtfSpecByPeriod(period)?.targetCandles ?? 300;
+}
+
+/**
+ * Deterministically aggregates real lower-timeframe candles into an exact higher timeframe bucket.
+ * Never fabricates missing buckets or artificial prices.
+ */
+export function aggregateCandlesToTimeframe(
+  candles: Candle[],
+  targetPeriodSec: number,
+  nowSec?: number
+): Candle[] {
+  if (!Array.isArray(candles) || candles.length === 0 || targetPeriodSec <= 0) return [];
+  const buckets = new Map<number, Candle>();
+
+  for (const c of candles) {
+    if (
+      !Number.isFinite(c.time) ||
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close)
+    ) {
+      continue;
+    }
+    const bucketStart = Math.floor(c.time / targetPeriodSec) * targetPeriodSec;
+    const existing = buckets.get(bucketStart);
+    if (!existing) {
+      buckets.set(bucketStart, {
+        time: bucketStart,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        complete: nowSec !== undefined ? bucketStart + targetPeriodSec <= nowSec : Boolean(c.complete),
+      });
+    } else {
+      existing.high = Math.max(existing.high, c.high);
+      existing.low = Math.min(existing.low, c.low);
+      existing.close = c.close;
+      existing.complete =
+        nowSec !== undefined
+          ? bucketStart + targetPeriodSec <= nowSec
+          : Boolean(existing.complete && c.complete);
+    }
+  }
+
+  return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+}
+
+/**
+ * Picks the richest real dataset for a higher timeframe:
+ * prefers live upstream PyQuotex candles once warmed (>=10 bars or >= resampled depth),
+ * otherwise falls back transparently to real 1m-aggregated bars during warm-up.
+ */
+export function selectBestMtfCandles(args: {
+  upstreamCandles: Candle[];
+  upstreamUpdatedAtMs: number | null;
+  resampledCandles: Candle[];
+  resampledUpdatedAtMs: number | null;
+  minTrendBars?: number;
+}): { candles: Candle[]; source: MtfTimeframeSource; updatedAtMs: number | null } {
+  const minBars = args.minTrendBars ?? 10;
+  const up = args.upstreamCandles;
+  const re = args.resampledCandles;
+
+  if (up.length >= minBars || (up.length > 0 && up.length >= re.length)) {
+    return {
+      candles: up,
+      source: 'PYQUOTEX_LIVE',
+      updatedAtMs: args.upstreamUpdatedAtMs,
+    };
+  }
+  if (re.length > 0) {
+    return {
+      candles: re,
+      source: 'RESAMPLED_1M',
+      updatedAtMs: args.resampledUpdatedAtMs,
+    };
+  }
+  return { candles: [], source: 'WARMING', updatedAtMs: null };
 }
 
 export function buildMultiTimeframeFromValidated(

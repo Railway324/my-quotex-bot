@@ -120,8 +120,8 @@ export function AiKnowledgePanel({
               Protected Memory: {syncStatus?.sourceLabel ?? 'Local + Server + Cloud'}
             </div>
             <div className="text-[10px] text-slate-400 font-mono">
-              Gemini 4 Flash · Knowledge Transfer Active · v{knowledge.version} · {knowledge.processedSignalIds.length} unique IDs ·{' '}
-              {knowledge.recentLossLessons.length} loss lessons
+              Independent of History (clearing History never deletes AI memory) · v{knowledge.version} ·{' '}
+              {knowledge.processedSignalIds.length} unique IDs · {knowledge.recentLossLessons.length} loss lessons
             </div>
           </div>
         </div>
@@ -293,28 +293,6 @@ export function AiKnowledgePanel({
         </div>
       </div>
 
-      {/* AI Capital Growth & Stake Strategy Memory */}
-      {knowledge.moneyManagement && (
-        <div
-          data-testid="ai-capital-growth-card"
-          className="rounded-lg border border-cyan-500/20 bg-[#050912] p-2.5 space-y-1"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <span className="font-semibold text-cyan-300">
-              AI Account Growth & Stake Memory (Min $1)
-            </span>
-            <span className="font-mono text-[10px] text-slate-300">
-              Risk {knowledge.moneyManagement.optimalRiskPct.toFixed(1)}% · Tier{' '}
-              {knowledge.moneyManagement.bestCompoundingTier} · TP {knowledge.moneyManagement.targetHitsCount} / SL{' '}
-              {knowledge.moneyManagement.stopLossHitsCount}
-            </span>
-          </div>
-          <div className="text-[10px] text-slate-300 leading-snug">
-            {knowledge.moneyManagement.growthRuleNote}
-          </div>
-        </div>
-      )}
-
       {/* Confidence Calibration & UTC+6 Hours */}
       {(insights.confidenceCalibration.length > 0 ||
         insights.bestHoursUtc6.length > 0 ||
@@ -366,6 +344,40 @@ export function AiKnowledgePanel({
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Global All-Market Fixes (learned from any pair, enforced across ALL pairs) */}
+      {insights.globalFixes.length > 0 && (
+        <div
+          data-testid="ai-global-fixes-card"
+          className="space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-cyan-300">
+              All-Market Global Fixes ({insights.globalFixes.length})
+            </span>
+            <span className="font-mono text-[9px] text-emerald-300/90">Protects Every Pair</span>
+          </div>
+          <div className="space-y-1">
+            {insights.globalFixes.map((gf) => (
+              <div
+                key={gf.key}
+                className="rounded-lg border border-cyan-500/20 bg-[#050912] px-2.5 py-1.5 space-y-0.5 text-[10px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-cyan-200 truncate">{gf.label}</span>
+                  <span className={`font-mono shrink-0 ${gf.cooldownActive ? 'text-amber-300' : 'text-slate-400'}`}>
+                    {gf.cooldownActive && gf.cooldownLabel
+                      ? `${gf.cooldownLabel} · `
+                      : ''}
+                    {gf.lossCount}x ({gf.affectedCount} {gf.affectedCount === 1 ? 'pair' : 'pairs'})
+                  </span>
+                </div>
+                <div className="text-slate-300 leading-snug">{gf.fixRule}</div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

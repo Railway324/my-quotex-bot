@@ -1,9 +1,9 @@
-import type { PyQuotexMarketItem, PyQuotexNormalizedCandle } from './pyquotex';
+import type { MtfTimeframeStatus, PyQuotexMarketItem, PyQuotexNormalizedCandle } from './pyquotex';
 import type { SavedOtcSignal, SignalFrequencyMode } from '../services/firebaseClient';
 
 export const TEN_MIN_WINDOW_MS = 10 * 60 * 1000;
 export const GUARANTEE_TRIGGER_MS = 9 * 60 * 1000; // Final minute of 10m cycle
-export const EARLY_HIGH_ACCURACY_MIN_SCORE = 76;
+export const EARLY_HIGH_ACCURACY_MIN_SCORE = 80;
 export const MIN_PAYOUT_THRESHOLD = 77;
 export const AUTO_RESELECT_MARKET_COUNT = 8;
 export const MTG_STAKE_MULTIPLIER = 2.2;
@@ -53,6 +53,7 @@ export interface MarketScanCandidate {
   blueprintOverextended?: boolean;
   blueprintSmcSummary?: string;
   blueprintPatternNames?: string[];
+  mtfStatus?: MtfTimeframeStatus[];
   blueprintSummary?: string;
 }
 
@@ -214,7 +215,23 @@ export function computeCandidateAccuracy(c: MarketScanCandidate): RankedOtcCandi
     score += 4;
   }
   if (c.setupType === 'REVERSAL' && c.structureTrend === 'RANGING') {
-    score -= 4;
+    score -= 6;
+  }
+  // Penalize trend-continuation entries firing straight into opposing S/R walls (main cause of SNR_BREAKTHROUGH losses)
+  if (
+    c.setupType === 'TREND_CONTINUATION' &&
+    ((resolvedDirection === 'CALL' && c.snrZone === 'AT_RESISTANCE') ||
+      (resolvedDirection === 'PUT' && c.snrZone === 'AT_SUPPORT'))
+  ) {
+    score -= 12;
+  }
+  // Penalize blind S/R reversals directly against strong structure trend
+  if (
+    c.setupType === 'REVERSAL' &&
+    structureConflict &&
+    (c.snrZone === 'AT_SUPPORT' || c.snrZone === 'AT_RESISTANCE')
+  ) {
+    score -= 9;
   }
 
   if (c.payout >= 88) score += 4;
@@ -889,9 +906,13 @@ export function evaluateWallClockScheduler(
         !r.blockedByTrap &&
         !r.knowledgeAvoid &&
         (r.blueprintHardVetoes?.length ?? 0) === 0 &&
+        !r.blueprintSrObstruction &&
+        !r.blueprintOverextended &&
+        r.blueprintVolState !== 'EXTREME' &&
         r.direction !== 'WAIT' &&
         r.candleCount >= 25 &&
-        (r.sequenceMatched || r.validForSignal || r.accuracyScore >= minAutoScore)
+        r.accuracyScore >= minAutoScore &&
+        (r.sequenceMatched || r.validForSignal || r.accuracyScore >= minAutoScore + 4)
     ) ?? null;
 
   if (autoBest) {

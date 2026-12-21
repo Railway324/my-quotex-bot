@@ -1,23 +1,22 @@
 {
   "selectedSymbols": [
-    "GBPCAD_otc",
-    "USDPKR_otc",
-    "AUDCHF_otc",
-    "DASUSD_otc",
-    "ETCUSD_otc",
-    "XAGUSD_otc",
-    "USCrude_otc",
+    "BRLUSD_otc",
+    "USDNGN_otc",
     "USDARS_otc",
-    "USDCAD_otc",
-    "AUDJPY_otc",
-    "EURAUD_otc",
-    "EURUSD_otc",
-    "LINUSD_otc",
-    "GBPUSD_otc",
-    "BTCUSD_otc",
-    "ETHUSD_otc"
+    "USDINR_otc",
+    "USDBDT_otc",
+    "NZDJPY_otc",
+    "USDDZD_otc",
+    "USDMXN_otc",
+    "USDCOP_otc",
+    "USDPHP_otc",
+    "USDIDR_otc",
+    "USDPKR_otc",
+    "USDEGP_otc",
+    "BCHUSD_otc",
+    "DASUSD_otc"
   ],
-  "focusedSymbol": "AUDJPY_otc",
+  "focusedSymbol": "BRLUSD_otc",
   "sniperStatus": "IDLE",
   "config": {
     "minConfidenceScore": 78,
@@ -676,39 +675,34 @@
     "latestAdaptiveAdjustment": "Collecting baseline (requires 30 verified observations before weight shifts)."
   },
   "quotaState": {
-    "utcDayKey": "2026-12-19",
+    "utcDayKey": "2026-12-21",
     "freePlanLimitReached": true,
     "unlockedSymbols": [
-      "GBPCAD_otc",
-      "USDPKR_otc",
-      "AUDCHF_otc",
-      "BTCUSD_otc",
-      "LINUSD_otc",
-      "DASUSD_otc",
-      "ETHUSD_otc",
-      "ETCUSD_otc",
-      "GBPUSD_otc",
-      "XAGUSD_otc",
-      "TRUUSD_otc",
-      "USCrude_otc",
+      "BRLUSD_otc",
+      "USDNGN_otc",
       "USDARS_otc",
-      "USDCAD_otc",
-      "AUDJPY_otc",
+      "USDINR_otc",
+      "USDBDT_otc",
+      "NZDJPY_otc",
+      "USDDZD_otc",
+      "USDMXN_otc",
+      "USDCOP_otc",
+      "USDPHP_otc",
+      "USDIDR_otc",
+      "USDPKR_otc",
+      "AXSUSD_otc",
+      "USDEGP_otc",
       "BCHUSD_otc",
-      "EURAUD_otc",
-      "EURNZD_otc",
-      "GBPCHF_otc",
-      "EURUSD_otc"
+      "DASUSD_otc"
     ],
     "accountQuotas": {
       "k_284cad1cacaf423f": {
         "freePlanLimitReached": true,
         "unlockedSymbols": [
-          "GBPCAD_otc",
-          "USDPKR_otc",
-          "AUDCHF_otc",
-          "BTCUSD_otc",
-          "LINUSD_otc"
+          "BRLUSD_otc",
+          "USDNGN_otc",
+          "USDARS_otc",
+          "USDINR_otc"
         ],
         "probedToday": true,
         "invalid": false
@@ -716,11 +710,10 @@
       "k_5b96354278f28d3d": {
         "freePlanLimitReached": true,
         "unlockedSymbols": [
-          "DASUSD_otc",
-          "ETHUSD_otc",
-          "ETCUSD_otc",
-          "GBPUSD_otc",
-          "XAGUSD_otc"
+          "USDBDT_otc",
+          "NZDJPY_otc",
+          "USDDZD_otc",
+          "USDMXN_otc"
         ],
         "probedToday": true,
         "invalid": false
@@ -728,11 +721,10 @@
       "k_4401277271048609": {
         "freePlanLimitReached": true,
         "unlockedSymbols": [
-          "TRUUSD_otc",
-          "USCrude_otc",
-          "USDARS_otc",
-          "USDCAD_otc",
-          "AUDJPY_otc"
+          "USDCOP_otc",
+          "USDPHP_otc",
+          "USDIDR_otc",
+          "USDPKR_otc"
         ],
         "probedToday": true,
         "invalid": false
@@ -740,11 +732,10 @@
       "k_f2b2ef35cf51306a": {
         "freePlanLimitReached": true,
         "unlockedSymbols": [
+          "AXSUSD_otc",
+          "USDEGP_otc",
           "BCHUSD_otc",
-          "EURAUD_otc",
-          "EURNZD_otc",
-          "GBPCHF_otc",
-          "EURUSD_otc"
+          "DASUSD_otc"
         ],
         "probedToday": true,
         "invalid": false

@@ -103,6 +103,20 @@ export interface MoneyManagementMemory {
   lastUpdatedAtMs: number;
 }
 
+export interface GlobalTrapGuard {
+  key: string; // e.g. 'SNR_BREAKTHROUGH::AT_RESISTANCE'
+  reasonCode: string;
+  snrZone: string;
+  trendContext: string;
+  label: string;
+  fixRule: string;
+  lossCount: number;
+  recoveryWins: number;
+  affectedSymbols: string[];
+  lastLossAtMs: number;
+  cooldownUntilMs: number;
+}
+
 export interface PersistentAiKnowledgeState {
   version: number;
   updatedAtMs: number;
@@ -126,6 +140,7 @@ export interface PersistentAiKnowledgeState {
   volatilityStats: Record<string, KnowledgeStatBucket>;
   confidenceBuckets: Record<string, KnowledgeStatBucket>;
   lossReasonCounts: Record<string, number>;
+  globalTrapGuards?: Record<string, GlobalTrapGuard>;
   symbolProfiles: Record<string, SymbolKnowledgeProfile>;
   recentLossLessons: LossLessonEntry[];
   recentEvents: LearnedTradeEvent[];
@@ -191,6 +206,7 @@ export function createInitialAiKnowledgeState(): PersistentAiKnowledgeState {
     volatilityStats: {},
     confidenceBuckets: {},
     lossReasonCounts: {},
+    globalTrapGuards: {},
     symbolProfiles: {},
     recentLossLessons: [],
     recentEvents: [],
@@ -244,6 +260,147 @@ function normalizeBucketMap(raw: unknown, nowMs: number): Record<string, Knowled
     if (!k) continue;
     const norm = normalizeBucket(v, nowMs);
     if (norm) out[k] = norm;
+  }
+  return out;
+}
+
+function buildGlobalTrapKey(input: {
+  reasonCode: string;
+  snrZone: string;
+  trendContext: string;
+}): string {
+  const code = String(input.reasonCode || 'SETUP_UNDERPERFORMED').toUpperCase();
+  const zone = String(input.snrZone || 'MID_RANGE').toUpperCase();
+  const trend = String(input.trendContext || 'RANGING').toUpperCase();
+  if (code === 'SNR_BREAKTHROUGH') return `SNR_BREAKTHROUGH::${zone}`;
+  if (code === 'MID_RANGE_CHOP') return 'MID_RANGE_CHOP::MID_RANGE';
+  if (code === 'COUNTER_TREND_MIDRANGE') return `COUNTER_TREND_MIDRANGE::${trend}`;
+  if (code === 'VOLATILE_SPIKE_TRAP') return 'VOLATILE_SPIKE_TRAP::HIGH';
+  return `${code}::${zone}::${trend}`;
+}
+
+function buildGlobalFixMeta(input: {
+  reasonCode: string;
+  snrZone: string;
+  trendContext: string;
+}): { label: string; fixRule: string } {
+  const code = String(input.reasonCode || 'SETUP_UNDERPERFORMED').toUpperCase();
+  const zoneLabel = String(input.snrZone || 'MID_RANGE').replace(/_/g, ' ');
+  const trendLabel = String(input.trendContext || 'RANGING').replace(/_/g, ' ');
+  if (code === 'SNR_BREAKTHROUGH') {
+    return {
+      label: `All-Market S/R Breakthrough (${zoneLabel})`,
+      fixRule: `Applied to ALL markets: require decisive wick+body rejection close at ${zoneLabel} and block continuation entries into key levels.`,
+    };
+  }
+  if (code === 'MID_RANGE_CHOP') {
+    return {
+      label: 'All-Market Mid-Range Chop Guard',
+      fixRule: 'Applied to ALL markets: block dead MID_RANGE entries without strong S/R or multi-timeframe confluence.',
+    };
+  }
+  if (code === 'COUNTER_TREND_MIDRANGE') {
+    return {
+      label: `All-Market Counter-Trend Guard (${trendLabel})`,
+      fixRule: `Applied to ALL markets: block counter-trend mid-range entries against ${trendLabel} flow.`,
+    };
+  }
+  if (code === 'VOLATILE_SPIKE_TRAP') {
+    return {
+      label: 'All-Market High-Volatility Spike Guard',
+      fixRule: 'Applied to ALL markets: skip high-volatility spike candles with erratic opposing wicks.',
+    };
+  }
+  return {
+    label: `All-Market Guard (${zoneLabel} · ${trendLabel})`,
+    fixRule: `Applied to ALL markets: require stronger confluence in ${zoneLabel} + ${trendLabel} after recent loss.`,
+  };
+}
+
+function normalizeGlobalTrapGuards(
+  raw: unknown,
+  lessons: LossLessonEntry[]
+): Record<string, GlobalTrapGuard> {
+  const out: Record<string, GlobalTrapGuard> = {};
+  if (raw && typeof raw === 'object') {
+    for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object') continue;
+      const g = val as Partial<GlobalTrapGuard>;
+      const reasonCode = typeof g.reasonCode === 'string' && g.reasonCode ? g.reasonCode : 'SETUP_UNDERPERFORMED';
+      const snrZone = typeof g.snrZone === 'string' && g.snrZone ? g.snrZone : 'MID_RANGE';
+      const trendContext = typeof g.trendContext === 'string' && g.trendContext ? g.trendContext : 'RANGING';
+      const meta = buildGlobalFixMeta({ reasonCode, snrZone, trendContext });
+      const lastLossAtMs = safeNum(g.lastLossAtMs, 0);
+      out[key] = {
+        key,
+        reasonCode,
+        snrZone,
+        trendContext,
+        label: typeof g.label === 'string' && g.label ? g.label : meta.label,
+        fixRule: typeof g.fixRule === 'string' && g.fixRule ? g.fixRule : meta.fixRule,
+        lossCount: Math.max(1, safeInt(g.lossCount, 1)),
+        recoveryWins: safeInt(g.recoveryWins, 0),
+        affectedSymbols: Array.isArray(g.affectedSymbols)
+          ? [...new Set(g.affectedSymbols.filter((x): x is string => typeof x === 'string' && Boolean(x)))].slice(0, 20)
+          : [],
+        lastLossAtMs,
+        cooldownUntilMs: safeNum(g.cooldownUntilMs, lastLossAtMs > 0 ? lastLossAtMs + WEAK_TRAP_EXPIRY_MS : 0),
+      };
+    }
+  }
+  // Losslessly backfill global guards from historical loss lessons if missing (protects existing saved memory immediately!)
+  for (const lesson of lessons) {
+    const key = buildGlobalTrapKey({
+      reasonCode: lesson.reasonCode,
+      snrZone: lesson.snrZone,
+      trendContext: lesson.trendContext,
+    });
+    if (out[key]) {
+      const existing = out[key];
+      const nextSymbols = [...new Set([...existing.affectedSymbols, lesson.symbol])].slice(0, 20);
+      const nextLastLoss = Math.max(existing.lastLossAtMs, safeNum(lesson.timestampMs, 0));
+      out[key] = {
+        ...existing,
+        affectedSymbols: nextSymbols,
+        lastLossAtMs: nextLastLoss,
+        cooldownUntilMs: Math.max(existing.cooldownUntilMs, nextLastLoss + WEAK_TRAP_EXPIRY_MS),
+      };
+      continue;
+    }
+    const meta = buildGlobalFixMeta({
+      reasonCode: lesson.reasonCode,
+      snrZone: lesson.snrZone,
+      trendContext: lesson.trendContext,
+    });
+    const ts = safeNum(lesson.timestampMs, 0);
+    out[key] = {
+      key,
+      reasonCode: lesson.reasonCode,
+      snrZone: lesson.snrZone,
+      trendContext: lesson.trendContext,
+      label: meta.label,
+      fixRule: meta.fixRule,
+      lossCount: 1,
+      recoveryWins: 0,
+      affectedSymbols: lesson.symbol ? [lesson.symbol] : [],
+      lastLossAtMs: ts,
+      cooldownUntilMs: ts > 0 ? ts + WEAK_TRAP_EXPIRY_MS : 0,
+    };
+  }
+  // Recount accurate lesson frequency when seeded without stored lossCount inflation
+  if (!raw || Object.keys(raw as Record<string, unknown>).length === 0) {
+    const counts = new Map<string, number>();
+    for (const lesson of lessons) {
+      const key = buildGlobalTrapKey({
+        reasonCode: lesson.reasonCode,
+        snrZone: lesson.snrZone,
+        trendContext: lesson.trendContext,
+      });
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    for (const [k, cnt] of counts.entries()) {
+      if (out[k]) out[k].lossCount = Math.max(out[k].lossCount, cnt);
+    }
   }
   return out;
 }
@@ -418,6 +575,7 @@ export function normalizeAiKnowledgeState(raw: unknown): PersistentAiKnowledgeSt
     volatilityStats: normalizeBucketMap(r.volatilityStats, nowMs),
     confidenceBuckets: normalizeBucketMap(r.confidenceBuckets, nowMs),
     lossReasonCounts,
+    globalTrapGuards: normalizeGlobalTrapGuards(r.globalTrapGuards, recentLossLessons),
     symbolProfiles,
     recentLossLessons,
     recentEvents,
@@ -677,6 +835,32 @@ export function mergeAiKnowledgeStates(
     lossReasonCounts[k] = Math.max(a.lossReasonCounts[k] ?? 0, b.lossReasonCounts[k] ?? 0);
   }
 
+  const globalTrapGuards: Record<string, GlobalTrapGuard> = {};
+  const gA = a.globalTrapGuards ?? {};
+  const gB = b.globalTrapGuards ?? {};
+  for (const k of new Set([...Object.keys(gA), ...Object.keys(gB)])) {
+    const ga = gA[k];
+    const gb = gB[k];
+    if (!ga) {
+      globalTrapGuards[k] = { ...gb };
+      continue;
+    }
+    if (!gb) {
+      globalTrapGuards[k] = { ...ga };
+      continue;
+    }
+    const lastLossAtMs = Math.max(ga.lastLossAtMs, gb.lastLossAtMs);
+    globalTrapGuards[k] = {
+      ...ga,
+      lossCount: Math.max(ga.lossCount, gb.lossCount),
+      recoveryWins: Math.max(ga.recoveryWins, gb.recoveryWins),
+      affectedSymbols: [...new Set([...ga.affectedSymbols, ...gb.affectedSymbols])].slice(0, 20),
+      lastLossAtMs,
+      cooldownUntilMs: Math.max(ga.cooldownUntilMs, gb.cooldownUntilMs, lastLossAtMs > 0 ? lastLossAtMs + WEAK_TRAP_EXPIRY_MS : 0),
+    };
+  }
+  const mergedGlobalGuards = normalizeGlobalTrapGuards(globalTrapGuards, recentLossLessons);
+
   const wins = Math.max(a.wins, b.wins);
   const losses = Math.max(a.losses, b.losses);
   const draws = Math.max(a.draws, b.draws);
@@ -736,6 +920,7 @@ export function mergeAiKnowledgeStates(
     volatilityStats,
     confidenceBuckets,
     lossReasonCounts,
+    globalTrapGuards: mergedGlobalGuards,
     symbolProfiles,
     recentLossLessons,
     recentEvents,
@@ -776,9 +961,9 @@ export function diagnoseLossCauseDetailed(signal: SavedOtcSignal): DetailedLossD
       reasonCode: 'COUNTER_TREND_MIDRANGE',
       diagnosis: `${signal.marketName} ${signal.direction} entered against ${trend} trend inside MID_RANGE chop.`,
       whatWouldPrevent: `Only take ${signal.direction} when price reaches major Support/Resistance or aligns with ${trend} direction.`,
-      correctiveAction: `Avoid ${setup} counter-trend mid-range entries & enforce 15m market cooldown.`,
+      correctiveAction: `Global fix (ALL markets): avoid ${setup} counter-trend mid-range entries against ${trend} + 15m guard.`,
       fixChecklist: [
-        `15m cooldown applied on ${signal.marketName}`,
+        'Global rule updated for ALL markets (not only this pair)',
         `Require MTF trend alignment instead of fading ${trend}`,
         stake > 1 ? `Drop next stake from $${stake} back to $1 recovery base` : 'Hold $1 protective base stake until next win',
       ],
@@ -789,9 +974,9 @@ export function diagnoseLossCauseDetailed(signal: SavedOtcSignal): DetailedLossD
       reasonCode: 'MID_RANGE_CHOP',
       diagnosis: `${signal.marketName} (${setup}) stalled inside dead MID_RANGE between key S/R levels.`,
       whatWouldPrevent: `Wait until candle touches outer Support/Resistance or clean Demand/Supply rejection (${conf}% conf wasn't anchored).`,
-      correctiveAction: `Filter out MID_RANGE setups without strong S/R confluence & pause pair 15m.`,
+      correctiveAction: 'Global fix (ALL markets): block MID_RANGE chop setups without strong S/R confluence for 15m.',
       fixChecklist: [
-        `15m cooldown applied on ${signal.marketName}`,
+        'Global rule applied across ALL markets',
         'Block MID_RANGE chop without S/R or FVG confirmation',
         'Reset stake sizing to Drawdown Guard ($1 minimum)',
       ],
@@ -802,9 +987,9 @@ export function diagnoseLossCauseDetailed(signal: SavedOtcSignal): DetailedLossD
       reasonCode: 'VOLATILE_SPIKE_TRAP',
       diagnosis: `${signal.marketName} suffered sharp spike/wick reversal under HIGH volatility against ${signal.direction}.`,
       whatWouldPrevent: 'Skip elevated-volatility candles with long opposing wicks until volatility normalizes.',
-      correctiveAction: `Tighten volatility cap on ${signal.marketName} & hold 15m cooldown.`,
+      correctiveAction: 'Global fix (ALL markets): tighten HIGH-volatility spike filter across every pair for 15m.',
       fixChecklist: [
-        `15m cooldown applied on ${signal.marketName}`,
+        'Global rule applied across ALL markets',
         'Block HIGH-volatility spike candles',
         'Reduce next risk % to protect Stop Loss headroom',
       ],
@@ -815,10 +1000,10 @@ export function diagnoseLossCauseDetailed(signal: SavedOtcSignal): DetailedLossD
       reasonCode: 'SNR_BREAKTHROUGH',
       diagnosis: `${signal.marketName} level at ${snr.replace(/_/g, ' ')} broke through instead of bouncing (${setup}).`,
       whatWouldPrevent: `Wait for confirmed rejection candle close away from ${snr.replace(/_/g, ' ')} with no squeeze.`,
-      correctiveAction: `Require decisive wick+body close confirmation at ${snr.replace(/_/g, ' ')} on ${signal.marketName}.`,
+      correctiveAction: `Global fix (ALL markets): tighten ${snr.replace(/_/g, ' ')} rejection & block continuation into key S/R.`,
       fixChecklist: [
-        `15m cooldown applied on ${signal.marketName}`,
-        `Require clean close away from ${snr.replace(/_/g, ' ')}`,
+        `Global rule applied to ALL markets at ${snr.replace(/_/g, ' ')}`,
+        `Require clean rejection wick + body close away from ${snr.replace(/_/g, ' ')}`,
         'Protect capital with $1 base stake on next entry',
       ],
     };
@@ -827,10 +1012,10 @@ export function diagnoseLossCauseDetailed(signal: SavedOtcSignal): DetailedLossD
     reasonCode: 'SETUP_UNDERPERFORMED',
     diagnosis: `${signal.marketName} ${signal.direction} via ${setup} failed to follow through in ${trend} (${conf}% conf).`,
     whatWouldPrevent: 'Require stronger 4-candle pattern + buyer/seller pressure confirmation before locking entry.',
-    correctiveAction: `Lower weight for ${setup} in ${snr.replace(/_/g, ' ')} + ${trend} for 15m & protect next stake.`,
+    correctiveAction: `Global fix (ALL markets): down-weight ${setup} in ${snr.replace(/_/g, ' ')} + ${trend} across every pair.`,
     fixChecklist: [
-      `15m cooldown applied on ${signal.marketName}`,
-      `Temporarily down-weight ${setup} under ${trend}`,
+      'Global rule applied across ALL markets',
+      `Down-weight ${setup} under ${trend}`,
       'Step down risk to Drawdown Guard ($1 minimum)',
     ],
   };
@@ -964,6 +1149,10 @@ export function learnFromSettledSignal(
     }
   }
 
+  const nextGlobalTrapGuards: Record<string, GlobalTrapGuard> = {
+    ...(currentState.globalTrapGuards ?? {}),
+  };
+
   if (outcomeKind === 'WIN') {
     nextBestSetup = setupType;
     nextBestZone = snrZone;
@@ -975,6 +1164,15 @@ export function learnFromSettledSignal(
     if (nextHourStats[hourKey].wins + nextHourStats[hourKey].losses >= 3 && nextHourStats[hourKey].winRate >= 68) {
       nextBestHours.add(hourUtc6);
       nextWeakHours.delete(hourUtc6);
+    }
+    // Track global recovery wins gently (never erases learned guards!)
+    for (const [gKey, guard] of Object.entries(nextGlobalTrapGuards)) {
+      if (guard.snrZone === snrZone || (guard.reasonCode === 'SETUP_UNDERPERFORMED' && guard.trendContext === trendContext && guard.snrZone === snrZone)) {
+        nextGlobalTrapGuards[gKey] = {
+          ...guard,
+          recoveryWins: guard.recoveryWins + 1,
+        };
+      }
     }
     latestPlanNote = `${isDirectWin ? 'Direct Win' : 'MTG Win'} reinforced on ${signal.marketName}: ${setupType} @ ${snrZone.replace(/_/g, ' ')} (${trendContext}).`;
     eventNote = `${isDirectWin ? 'Direct win' : 'Recovered on MTG'} via ${setupType}`;
@@ -992,6 +1190,33 @@ export function learnFromSettledSignal(
       nextBestHours.delete(hourUtc6);
     }
     nextLossReasonCounts[diag.reasonCode] = (nextLossReasonCounts[diag.reasonCode] ?? 0) + 1;
+
+    // Cross-market Global Trap Guard: protects ALL markets whenever ANY market hits this failure pattern
+    const gKey = buildGlobalTrapKey({
+      reasonCode: diag.reasonCode,
+      snrZone,
+      trendContext,
+    });
+    const prevGuard = nextGlobalTrapGuards[gKey];
+    const gMeta = buildGlobalFixMeta({
+      reasonCode: diag.reasonCode,
+      snrZone,
+      trendContext,
+    });
+    nextGlobalTrapGuards[gKey] = {
+      key: gKey,
+      reasonCode: diag.reasonCode,
+      snrZone,
+      trendContext,
+      label: gMeta.label,
+      fixRule: gMeta.fixRule,
+      lossCount: (prevGuard?.lossCount ?? 0) + 1,
+      recoveryWins: prevGuard?.recoveryWins ?? 0,
+      affectedSymbols: [...new Set([...(prevGuard?.affectedSymbols ?? []), signal.symbol])].slice(0, 20),
+      lastLossAtMs: nowMs,
+      cooldownUntilMs: nowMs + WEAK_TRAP_EXPIRY_MS,
+    };
+
     nextLossLessons.unshift({
       id: signal.id,
       symbol: signal.symbol,
@@ -1009,7 +1234,7 @@ export function learnFromSettledSignal(
       fixChecklist: diag.fixChecklist,
       timestampMs: nowMs,
     });
-    latestPlanNote = `Loss diagnosed (${diag.reasonCode}): ${diag.correctiveAction}`;
+    latestPlanNote = `Global fix (${diag.reasonCode}): ${diag.correctiveAction}`;
     eventNote = diag.correctiveAction;
   } else {
     eventNote = `Draw recorded (${setupType})`;
@@ -1154,6 +1379,7 @@ export function learnFromSettledSignal(
     volatilityStats: nextVolatilityStats,
     confidenceBuckets: nextConfidenceBuckets,
     lossReasonCounts: nextLossReasonCounts,
+    globalTrapGuards: nextGlobalTrapGuards,
     symbolProfiles: nextSymbolProfiles,
     recentLossLessons: nextLossLessons.slice(0, MAX_LOSS_LESSONS),
     recentEvents: nextRecentEvents,
@@ -1267,11 +1493,23 @@ export interface KnowledgeRankedStat {
   cooldownLabel?: string;
 }
 
+export interface GlobalTrapInsight {
+  key: string;
+  label: string;
+  fixRule: string;
+  lossCount: number;
+  affectedCount: number;
+  cooldownActive: boolean;
+  cooldownMsLeft: number;
+  cooldownLabel?: string;
+}
+
 export interface AiKnowledgeInsights {
   topSetups: KnowledgeRankedStat[];
   weakSetups: KnowledgeRankedStat[];
   topPairs: KnowledgeRankedStat[];
   weakPairs: KnowledgeRankedStat[];
+  globalFixes: GlobalTrapInsight[];
   bestHoursUtc6: KnowledgeRankedStat[];
   avoidHoursUtc6: KnowledgeRankedStat[];
   confidenceCalibration: KnowledgeRankedStat[];
@@ -1406,11 +1644,29 @@ export function getAiKnowledgeInsights(
 
   const topReason = Object.entries(state.lossReasonCounts).sort((a, b) => b[1] - a[1])[0];
 
+  const globalFixes: GlobalTrapInsight[] = Object.values(state.globalTrapGuards ?? {})
+    .map((g) => {
+      const msLeft = Math.max(0, g.cooldownUntilMs - nowMs);
+      return {
+        key: g.key,
+        label: g.label,
+        fixRule: g.fixRule,
+        lossCount: g.lossCount,
+        affectedCount: g.affectedSymbols.length,
+        cooldownActive: msLeft > 0,
+        cooldownMsLeft: msLeft,
+        cooldownLabel: msLeft > 0 ? formatCooldownLeft(msLeft) : undefined,
+      };
+    })
+    .sort((a, b) => Number(b.cooldownActive) - Number(a.cooldownActive) || b.lossCount - a.lossCount)
+    .slice(0, 6);
+
   return {
     topSetups,
     weakSetups,
     topPairs,
     weakPairs,
+    globalFixes,
     bestHoursUtc6,
     avoidHoursUtc6,
     confidenceCalibration,
@@ -1508,6 +1764,39 @@ export function evaluateAiKnowledgePlan(
         )})`;
       warningReasons.push(avoidReason);
       scoreDelta -= 14;
+    }
+  }
+
+  // Cross-market Global Trap Guards: a loss pattern on ANY market protects ALL markets!
+  const snrNorm = String(input.snrZone || 'MID_RANGE').toUpperCase();
+  const trendNorm = String(input.trendContext || 'RANGING').toUpperCase();
+  const volNorm = String(input.volatilityRegime || 'HEALTHY').toUpperCase();
+  const guards = Object.values(state.globalTrapGuards ?? {});
+  for (const g of guards) {
+    const matchesZoneTrap =
+      (g.reasonCode === 'SNR_BREAKTHROUGH' && (snrNorm === g.snrZone || (g.snrZone === 'AT_SUPPORT' && snrNorm === 'AT_RESISTANCE') || (g.snrZone === 'AT_RESISTANCE' && snrNorm === 'AT_SUPPORT'))) ||
+      (g.reasonCode === 'MID_RANGE_CHOP' && snrNorm === 'MID_RANGE') ||
+      (g.reasonCode === 'COUNTER_TREND_MIDRANGE' && snrNorm === 'MID_RANGE' && trendNorm === g.trendContext) ||
+      (g.reasonCode === 'VOLATILE_SPIKE_TRAP' && volNorm === 'HIGH') ||
+      (g.reasonCode === 'SETUP_UNDERPERFORMED' && snrNorm === g.snrZone && trendNorm === g.trendContext);
+
+    if (!matchesZoneTrap) continue;
+
+    // Exact match gets full 15m cross-market block; sibling S/R level gets strong tightening penalty
+    const exactMatch = g.snrZone === snrNorm || g.reasonCode === 'MID_RANGE_CHOP' || g.reasonCode === 'VOLATILE_SPIKE_TRAP';
+    if (g.cooldownUntilMs > nowMs && exactMatch) {
+      avoid = true;
+      const msLeft = g.cooldownUntilMs - nowMs;
+      avoidReason =
+        avoidReason ??
+        `Global all-market fix active: ${g.label} (${formatCooldownLeft(msLeft)})`;
+      warningReasons.push(`Global guard (${g.lossCount}x across ${Math.max(1, g.affectedSymbols.length)} pairs)`);
+      scoreDelta -= 16;
+    } else if (g.lossCount >= 2 && g.recoveryWins < g.lossCount * 2) {
+      // Lasting cross-market accuracy penalty after repeat failures until proven recovered by wins
+      const penalty = Math.min(10, 4 + g.lossCount * 1.5);
+      scoreDelta -= exactMatch ? penalty : penalty * 0.6;
+      warningReasons.push(`${g.label} (${g.lossCount}x global losses)`);
     }
   }
 

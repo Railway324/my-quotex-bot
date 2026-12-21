@@ -2,14 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   PYQUOTEX_TIMEFRAMES,
+  aggregateCandlesToTimeframe,
   buildMultiTimeframeFromValidated,
   getDefaultPyQuotexMarketLists,
+  getTargetCandlesForPeriod,
   normalizePyQuotexCandles,
+  selectBestMtfCandles,
   toEngineCandlesFromPyQuotex,
   toPyQuotexSymbolInfo,
   validatePyQuotexDataset,
   validatePyQuotexSymbolAndCategory,
 } from './pyquotex.ts';
+import { evaluateOtcBlueprintSnapshot } from './otcBlueprintEngine.ts';
+import { analyzeMarketStructure } from './pyquotexStructure.ts';
 import { analyzeOtcMarket } from './strategies.ts';
 
 const BASE_TIME = 1765000020; // Aligned cleanly to 60s? Let's align explicitly.
@@ -178,3 +183,125 @@ test('refuses feeding invalid/disconnected PyQuotex data to AI engine, passes va
   assert.equal(card.symbol, 'EURUSD');
   assert.ok(card.strategies.length >= 19);
 });
+
+test('multi-timeframe targets cover 1m, 5m, 15m, 30m, 1h, and 4h with sensible caps', () => {
+  assert.equal(getTargetCandlesForPeriod(60), 300);
+  assert.equal(getTargetCandlesForPeriod(300), 120);
+  assert.equal(getTargetCandlesForPeriod(900), 120);
+  assert.equal(getTargetCandlesForPeriod(1800), 100);
+  assert.equal(getTargetCandlesForPeriod(3600), 100);
+  assert.equal(getTargetCandlesForPeriod(14400), 80);
+});
+
+test('aggregateCandlesToTimeframe produces exact OHLC buckets with zero fabricated bars', () => {
+  assert.deepEqual(aggregateCandlesToTimeframe([], 300), []);
+
+  const bucketStart = Math.floor(ALIGNED_BASE / 300) * 300;
+  const input = [
+    { time: bucketStart, open: 1.1000, high: 1.1010, low: 1.0990, close: 1.1005, complete: true },
+    { time: bucketStart + 60, open: 1.1005, high: 1.1025, low: 1.1001, close: 1.1020, complete: true },
+    { time: bucketStart + 120, open: 1.1020, high: 1.1022, low: 1.0985, close: 1.0995, complete: true },
+    // Skip ahead 2 hours (must NOT fabricate intermediate empty buckets)
+    { time: bucketStart + 7200, open: 1.1050, high: 1.1060, low: 1.1040, close: 1.1055, complete: true },
+  ];
+  const aggregated = aggregateCandlesToTimeframe(input, 300, bucketStart + 7260);
+  assert.equal(aggregated.length, 2);
+  assert.deepEqual(aggregated[0], {
+    time: bucketStart,
+    open: 1.1000,
+    high: 1.1025,
+    low: 1.0985,
+    close: 1.0995,
+    complete: true,
+  });
+  assert.deepEqual(aggregated[1], {
+    time: bucketStart + 7200,
+    open: 1.1050,
+    high: 1.1060,
+    low: 1.1040,
+    close: 1.1055,
+    complete: false,
+  });
+});
+
+test('selectBestMtfCandles prefers live upstream once warmed and falls back transparently to resampled 1m', () => {
+  const mk = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      time: ALIGNED_BASE + i * 300,
+      open: 1.1,
+      high: 1.101,
+      low: 1.099,
+      close: 1.1005,
+      complete: true,
+    }));
+
+  const resampledChoice = selectBestMtfCandles({
+    upstreamCandles: [],
+    upstreamUpdatedAtMs: null,
+    resampledCandles: mk(20),
+    resampledUpdatedAtMs: 1234,
+  });
+  assert.equal(resampledChoice.source, 'RESAMPLED_1M');
+  assert.equal(resampledChoice.candles.length, 20);
+  assert.equal(resampledChoice.updatedAtMs, 1234);
+
+  const liveChoice = selectBestMtfCandles({
+    upstreamCandles: mk(12),
+    upstreamUpdatedAtMs: 9999,
+    resampledCandles: mk(60),
+    resampledUpdatedAtMs: 1234,
+  });
+  assert.equal(liveChoice.source, 'PYQUOTEX_LIVE');
+  assert.equal(liveChoice.candles.length, 12);
+  assert.equal(liveChoice.updatedAtMs, 9999);
+
+  const warmingChoice = selectBestMtfCandles({
+    upstreamCandles: [],
+    upstreamUpdatedAtMs: null,
+    resampledCandles: [],
+    resampledUpdatedAtMs: null,
+  });
+  assert.equal(warmingChoice.source, 'WARMING');
+  assert.equal(warmingChoice.candles.length, 0);
+});
+
+test('blueprint MTF_CONTEXT reaches CONFIRMED and reflects all five higher timeframes', () => {
+  const start = ALIGNED_BASE - 40 * 60;
+  const raw = makeRawCandles(40, 60, start);
+  const norm = normalizePyQuotexCandles(raw, 60, { nowSec: ALIGNED_BASE });
+  const candles = norm.map((c) => ({
+    time: c.time,
+    open: c.open,
+    high: c.high,
+    low: c.low,
+    close: c.close,
+    complete: c.complete,
+  }));
+  const structure = analyzeMarketStructure(norm, { swingSpan: 2 });
+
+  const bp = evaluateOtcBlueprintSnapshot({
+    candles,
+    periodSec: 60,
+    cutoffSec: ALIGNED_BASE,
+    payoutPct: 85,
+    proposedDirection: 'CALL',
+    structure,
+    trends: {
+      '1m': 'BULLISH',
+      '5m': 'BULLISH',
+      '15m': 'BULLISH',
+      '30m': 'BULLISH',
+      '1h': 'BULLISH',
+      '4h': 'BULLISH',
+    },
+    rsiValue: 62,
+  });
+
+  assert.equal(bp.htfContextStatus, 'CONFIRMED');
+  const mtfGroup = bp.evidenceGroups.find((g) => g.group === 'MTF_CONTEXT');
+  assert.ok(mtfGroup);
+  assert.equal(mtfGroup.available, true);
+  assert.equal(mtfGroup.score, 1);
+  assert.equal(mtfGroup.note, '5m:UP 15m:UP 30m:UP 1h:UP 4h:UP');
+});
+

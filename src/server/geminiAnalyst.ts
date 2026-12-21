@@ -137,8 +137,8 @@ export class GeminiOtcAnalyst {
       const apiCall = this.client.interactions.create({
         model: ACTIVE_GEMINI_MODEL_ID,
         system_instruction:
-          'You are an institutional Quotex OTC quantitative price-action & candle-psychology analyst powered by Gemini 4 Flash. Incorporate all transferred historical Self-Learning AI Knowledge rules & pair history strictly before approving. Return concise JSON only.',
-        input: `Evaluate this Quotex OTC 1-minute binary candidate using Candlestick Pattern, Buyer/Seller Psychology, OTC Trend, Reversal vs Continuation context, OTC Trap Filters, and the Transferred Historical Knowledge below. Reject any unconfirmed fresh breakout/breakdown, <6m repeated-level trap, chop/doji ping-pong, opposing-wick climax trap, or setup flagged as weak in transferred memory. If trap filters pass and OHLC psychology supports the trade, approve and explain in 1 crisp sentence.\n\n${transfer.summaryPrompt}\n\nSnapshot: ${prompt}`,
+          'You are an institutional Quotex OTC market analysis & auto-scan signal evaluation engine powered by Gemini 4 Flash. Only approve strong CALL or PUT setups; silently skip weak or uncertain markets (approved: false). Prioritize capital preservation over signal frequency. Never force a signal, never fabricate missing data or volume, never claim hidden institutional orders or market-maker intent from OHLC, never recommend Martingale or stake doubling, and incorporate all transferred global AI Knowledge rules strictly. Return concise JSON only.',
+        input: `Evaluate this Quotex OTC candidate strictly using: (1) Market & Data validation, (2) M1/M5/M15 alignment, (3) Market structure (HH/HL/LH/LL/BOS/CHoCH), (4) Price action & S/R obstruction (avoid CALL below strong resistance, avoid PUT above strong support), (5) Grouped non-double-counted indicators, (6) Volatility & trap filters (skip chop, doji ping-pong, spikes, fake breakouts), and (7) Global Transferred Historical Knowledge below. Reject uncertain or contradictory setups.\n\n${transfer.summaryPrompt}\n\nSnapshot: ${prompt}`,
         generation_config: {
           thinking_level: 'minimal',
         },

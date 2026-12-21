@@ -108,6 +108,14 @@ export function HistoryView({ ctx }: { ctx: SharedViewContext }) {
         </div>
       )}
 
+      <div
+        data-testid="history-knowledge-decoupled-note"
+        className="rounded-xl border border-cyan-500/20 bg-cyan-950/15 px-3.5 py-2 text-[11px] text-cyan-200/90"
+      >
+        {copy.historyDecoupledNote ??
+          'AI Knowledge & loss lessons are stored separately from History — clearing History never deletes what the AI learned.'}
+      </div>
+
       {/* 4 Summary Cards matching Reference 3 */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5">
         <div className="rounded-2xl border border-slate-800/90 bg-[#0B1220] p-3.5 flex items-center gap-3">
@@ -221,11 +229,6 @@ export function HistoryView({ ctx }: { ctx: SharedViewContext }) {
                       <span className="font-mono text-[11px] text-slate-400">
                         {formatSymbolPrice(s.entryPrice, s.symbol)}
                       </span>
-                      {typeof s.stakeAmount === 'number' && (
-                        <span className="font-mono text-[10px] font-bold text-indigo-300">
-                          ${s.stakeAmount}
-                        </span>
-                      )}
                     </div>
                     <div className="text-xs sm:text-sm font-bold text-white truncate">
                       {s.marketName}

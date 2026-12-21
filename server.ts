@@ -5,6 +5,7 @@ import path from 'path';
 import type { Timeframe } from './src/engine/types.ts';
 import { registerPyQuotexBridge } from './src/server/pyquotexBridge.ts';
 import { getSharedAiKnowledgeSnapshot, registerAiKnowledgeRoutes } from './src/server/aiKnowledgeRoutes.ts';
+import { registerSelfLearningRoutes } from './src/server/selfLearningRoutes.ts';
 import { GeminiOtcAnalyst } from './src/server/geminiAnalyst.ts';
 import { SniperService } from './src/server/sniperService.ts';
 
@@ -20,6 +21,9 @@ async function startServer() {
   const sniper = new SniperService(geminiAnalyst);
   registerPyQuotexBridge(app, httpServer);
   registerAiKnowledgeRoutes(app, { geminiAnalyst });
+  registerSelfLearningRoutes(app, {
+    getLegacyKnowledge: () => getSharedAiKnowledgeSnapshot(),
+  });
 
   app.get('/api/state', (_req, res) => {
     res.json(sniper.getSnapshot());

@@ -237,6 +237,37 @@ class PyQuotexServiceTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_preserve_existing_open_protects_green_inverted_hammer(self):
+        ts = 1765000020
+        official = [{
+            "time": ts,
+            "open": 1.10000,
+            "high": 1.10045,
+            "low": 1.09998,
+            "close": 1.10002,
+            "volume": None,
+            "complete": False,
+        }]
+        mid_bar_rt = [{
+            "time": ts,
+            "open": 1.10005,
+            "high": 1.10046,
+            "low": 1.09998,
+            "close": 1.10003,
+            "volume": None,
+            "complete": False,
+        }]
+        merged = PyQuotexConnector._merge_normalized_candles(
+            official,
+            mid_bar_rt,
+            preserve_existing_open=True,
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["open"], 1.10000)
+        self.assertEqual(merged[0]["close"], 1.10003)
+        self.assertEqual(merged[0]["high"], 1.10046)
+        self.assertGreater(merged[0]["close"], merged[0]["open"])
+
 
 if __name__ == "__main__":
     unittest.main()

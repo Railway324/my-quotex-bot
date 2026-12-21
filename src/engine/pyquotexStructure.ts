@@ -137,15 +137,38 @@ export function mergePyQuotexCandles(
       byTime.set(aligned, { ...c, time: aligned, candleStartTimestamp: aligned, period });
     } else {
       const isIncomplete = nowSec < aligned + period;
+      const existingIsSynthetic = existing.openSource === 'TICK_SYNTHETIC';
+      const incomingIsSynthetic = c.openSource === 'TICK_SYNTHETIC';
+      const incomingUpgradesOpen =
+        (c.openSource === 'BROKER' && existing.openSource !== 'BROKER') ||
+        (!incomingIsSynthetic && existingIsSynthetic);
+      const existingProtectsClosed = !isIncomplete && incomingIsSynthetic && !existingIsSynthetic;
+
+      if (existingProtectsClosed) {
+        continue;
+      }
+
       const existingNewer =
         isIncomplete &&
         typeof existing.receivedAtTimestamp === 'number' &&
         typeof c.receivedAtTimestamp === 'number' &&
         existing.receivedAtTimestamp > c.receivedAtTimestamp;
 
-      // Prefer incoming OHLC for closed bars; for the active live candle, keep wider bounds & never regress to older ticks
-      const mergedOpen = existingNewer ? existing.open : c.open;
+      // Always prefer authoritative broker `open` over a tick-synthesized rollover open so tiny-body
+      // candles (e.g., green inverted hammers) never flip color due to a 1-tick rollover offset.
+      // For the active live candle, keep fresher live tick close & wider bounds.
+      const mergedOpen = !isIncomplete
+        ? c.open
+        : incomingUpgradesOpen
+        ? c.open
+        : existingNewer
+        ? existing.open
+        : c.open;
       const mergedClose = existingNewer ? existing.close : c.close;
+      const mergedOpenSource =
+        c.openSource === 'BROKER' || existing.openSource === 'BROKER'
+          ? 'BROKER'
+          : c.openSource ?? existing.openSource;
       const high = isIncomplete
         ? Math.max(existing.high, c.high, mergedOpen, mergedClose)
         : Math.max(c.high, Math.max(c.open, c.close));
@@ -160,6 +183,7 @@ export function mergePyQuotexCandles(
         period,
         open: mergedOpen,
         close: mergedClose,
+        openSource: mergedOpenSource,
         latestPrice: existingNewer ? existing.latestPrice ?? existing.close : c.latestPrice ?? c.close,
         receivedAtTimestamp: existingNewer ? existing.receivedAtTimestamp : c.receivedAtTimestamp,
         high,
@@ -212,6 +236,7 @@ export function applyLivePriceTick(
         latestPrice: price,
         sourceTimestamp: tickSec,
         receivedAtTimestamp: timestampMs,
+        openSource: 'TICK_SYNTHETIC',
       },
     ];
   }
@@ -259,6 +284,7 @@ export function applyLivePriceTick(
       latestPrice: price,
       sourceTimestamp: tickSec,
       receivedAtTimestamp: timestampMs,
+      openSource: 'TICK_SYNTHETIC',
     });
     return next;
   }

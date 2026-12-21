@@ -504,6 +504,7 @@ class PyQuotexConnector:
     def _merge_normalized_candles(
         *batches: List[Dict[str, Any]],
         limit: int = 480,
+        preserve_existing_open: bool = False,
     ) -> List[Dict[str, Any]]:
         """Deduplicate normalized candles by aligned Unix start time and sort ascending."""
         by_time: Dict[int, Dict[str, Any]] = {}
@@ -519,6 +520,16 @@ class PyQuotexConnector:
                     by_time[ts] = dict(bar)
                 else:
                     merged_bar = dict(bar)
+                    if preserve_existing_open:
+                        merged_bar["open"] = existing["open"]
+                        if existing.get("complete") and not merged_bar.get("complete"):
+                            merged_bar["close"] = existing["close"]
+                            merged_bar["high"] = existing["high"]
+                            merged_bar["low"] = existing["low"]
+                            merged_bar["complete"] = True
+                        else:
+                            merged_bar["high"] = max(existing["high"], merged_bar["high"], merged_bar["open"], merged_bar["close"])
+                            merged_bar["low"] = min(existing["low"], merged_bar["low"], merged_bar["open"], merged_bar["close"])
                     if merged_bar.get("volume") is None and existing.get("volume") is not None:
                         merged_bar["volume"] = existing["volume"]
                     by_time[ts] = merged_bar
@@ -669,6 +680,7 @@ class PyQuotexConnector:
                                 collected,
                                 rt_norm,
                                 limit=self._MAX_CACHED_CANDLES,
+                                preserve_existing_open=True,
                             )
                     except Exception:
                         pass

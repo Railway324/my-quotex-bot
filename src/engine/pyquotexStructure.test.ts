@@ -141,6 +141,49 @@ test('mergePyQuotexCandles preserves fresher live ticks on active incomplete bar
   assert.equal(merged[0].low, 1.095);
 });
 
+test('mergePyQuotexCandles fixes green inverted hammer when broker open replaces tick-synthesized rollover open', () => {
+  // Previous bar closed at 1.10005 on client 1s tick poll
+  const prev = [
+    {
+      ...mkCandle(ALIGNED, 1.0998, 1.1001, 1.09975, 1.10005),
+      openSource: 'BROKER' as const,
+      complete: true,
+    },
+  ];
+  // Client rolls over on live ticks: synthesizes open=1.10005, spikes to 1.10045, dips to 1.09998, current close=1.10002 (looks RED!)
+  let ticked = applyLivePriceTick(prev, 1.10045, (ALIGNED + 65) * 1000, 60);
+  ticked = applyLivePriceTick(ticked, 1.09998, (ALIGNED + 75) * 1000, 60);
+  ticked = applyLivePriceTick(ticked, 1.10002, (ALIGNED + 88) * 1000, 60);
+  assert.equal(ticked[1].openSource, 'TICK_SYNTHETIC');
+  assert.ok(ticked[1].close < ticked[1].open, 'synthetic rollover makes it temporarily look red');
+
+  // Authoritative Quotex candle arrives from a 5s-cached poll (receivedAtTimestamp is OLDER than the 1s tick!)
+  // Official Quotex open is 1.10000 and close is 1.10002 -> GREEN inverted hammer!
+  const brokerCandle: PyQuotexNormalizedCandle = {
+    ...mkCandle(ALIGNED + 60, 1.10000, 1.10045, 1.09998, 1.10002),
+    receivedAtTimestamp: (ALIGNED + 80) * 1000,
+    complete: false,
+    openSource: 'BROKER',
+  };
+  const merged = mergePyQuotexCandles(ticked, [brokerCandle], 60, { nowSec: ALIGNED + 90 });
+  assert.equal(merged[1].open, 1.10000);
+  assert.equal(merged[1].close, 1.10002);
+  assert.ok(merged[1].close > merged[1].open, 'broker open must restore GREEN inverted hammer');
+  assert.equal(merged[1].openSource, 'BROKER');
+
+  // A tick-synthesized bar arriving later must NEVER overwrite an already closed broker bar
+  const closedBroker = [{ ...brokerCandle, complete: true }];
+  const syntheticLate: PyQuotexNormalizedCandle = {
+    ...mkCandle(ALIGNED + 60, 1.10005, 1.10045, 1.09998, 1.10002),
+    receivedAtTimestamp: (ALIGNED + 130) * 1000,
+    complete: true,
+    openSource: 'TICK_SYNTHETIC',
+  };
+  const protectedClosed = mergePyQuotexCandles(closedBroker, [syntheticLate], 60, { nowSec: ALIGNED + 130 });
+  assert.equal(protectedClosed[0].open, 1.10000);
+  assert.ok(protectedClosed[0].close > protectedClosed[0].open);
+});
+
 test('analyzeMarketStructure detects BULLISH uptrend (HH / HL)', () => {
   // Smooth uptrend with clear peaks and troughs spaced > 2 bars apart
   const prices = [
