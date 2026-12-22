@@ -85,6 +85,8 @@ interface OtcAnalysisPageProps {
 interface PreviewResponse {
   ok: boolean;
   candleCount?: number;
+  historyAttempted?: boolean;
+  historyPlateaued?: boolean;
   currentPrice?: number | null;
   latestCandleOpen?: number | null;
   previousCandleClose?: number | null;
@@ -542,7 +544,13 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     async (
       sym: string,
       options?: { warmup?: boolean }
-    ): Promise<{ cand: MarketScanCandidate | null; candleCount: number; error?: string }> => {
+    ): Promise<{
+      cand: MarketScanCandidate | null;
+      candleCount: number;
+      historyAttempted?: boolean;
+      historyPlateaued?: boolean;
+      error?: string;
+    }> => {
       const mInfo = marketBySymbolRef.current.get(sym);
       const inferredType: PyQuotexMarketType = sym.endsWith('_otc') ? 'OTC' : 'REAL';
       const mName = mInfo?.name ?? sym;
@@ -555,7 +563,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
       try {
         const previewCtrl = new AbortController();
-        const previewTimer = setTimeout(() => previewCtrl.abort(), isWarmup ? 20_000 : 22_000);
+        const previewTimer = setTimeout(() => previewCtrl.abort(), isWarmup ? 28_000 : 24_000);
         const previewRes = await fetch(
           `/api/pyquotex/analyze-preview?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&minConfidence=64&payout=${encodeURIComponent(String(payout))}${isWarmup ? '&warmup=1' : ''}`,
           { cache: 'no-store', signal: previewCtrl.signal }
@@ -570,7 +578,13 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         const reportedCount = warmedCandleCountRef.current[sym] ?? data?.candleCount ?? 0;
         if (!previewRes.ok || !data?.ok || !data.analysis || !data.structure) {
           if (aiRunningRef.current) {
-            return { cand: null, candleCount: reportedCount, error: data?.error ?? 'Warming candle history' };
+            return {
+              cand: null,
+              candleCount: reportedCount,
+              historyAttempted: data?.historyAttempted,
+              historyPlateaued: data?.historyPlateaued,
+              error: data?.error ?? 'Warming candle history',
+            };
           }
           const fbCtrl = new AbortController();
           const fbTimer = setTimeout(() => fbCtrl.abort(), 4_000);
@@ -844,6 +858,8 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
             blueprintSummary: bp?.summaryNote,
           },
           candleCount: warmedCandleCountRef.current[sym] ?? data.candleCount ?? 0,
+          historyAttempted: data.historyAttempted,
+          historyPlateaued: data.historyPlateaued,
         };
       } catch {
         return { cand: null, candleCount: warmedCandleCountRef.current[sym] ?? 0, error: 'Network hiccup' };
@@ -854,7 +870,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
   // Real live prices & candle directions ONLY for user-selected markets
   const refreshLiveSnapshots = useCallback(async () => {
-    if (bgSnapshotInFlightRef.current) return;
+    if (bgSnapshotInFlightRef.current || aiRunningRef.current) return;
     const targets = selectedSymbolsRef.current.slice(0, 8);
     if (targets.length === 0) return;
 
@@ -862,7 +878,9 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     try {
       const updates: Record<string, MarketScanCandidate> = {};
       for (const cur of targets) {
+        if (aiRunningRef.current) break;
         const res = await scanSingleMarket(cur);
+        if (aiRunningRef.current) break;
         if (res.cand) updates[cur] = res.cand;
       }
       if (Object.keys(updates).length > 0) {
@@ -901,7 +919,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   useEffect(() => {
     if (!status?.connected || selectedSymbols.length === 0) return;
     let cancelled = false;
-    const targets = selectedSymbols.slice(0, 10);
+    const targets = selectedSymbols.slice(0, 6);
 
     const preloadBatch = async () => {
       if (preloadInFlightRef.current || cancelled || aiRunningRef.current) return;
@@ -909,7 +927,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       const pendingTargets = targets.filter((sym) => {
         if (sym === focusedSymbolRef.current) return false;
         const cached = clientCandleCacheRef.current.get(`${sym}:${period}`);
-        return !cached || cached.candles.length < 300 || now - cached.fetchedAtMs > 25_000;
+        return !cached || cached.candles.length < 140 || now - cached.fetchedAtMs > 25_000;
       });
       if (pendingTargets.length === 0) return;
 
@@ -920,12 +938,12 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           const inferredType: PyQuotexMarketType = sym.endsWith('_otc') ? 'OTC' : 'REAL';
           const cacheKey = `${sym}:${period}`;
           const existing = clientCandleCacheRef.current.get(cacheKey);
-          const needsDeep = !existing || existing.candles.length < 300;
+          const needsDeep = !existing || existing.candles.length < 140;
           try {
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 14000);
+            const timer = setTimeout(() => controller.abort(), 11000);
             const res = await fetch(
-              `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=300&fast=1${
+              `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=140&fast=1${
                 needsDeep ? '&backfill=1' : ''
               }`,
               { cache: 'no-store', signal: controller.signal }
@@ -1883,7 +1901,9 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       void evaluateAndMaybePublish(selectedSymbolsRef.current);
     }, 600);
 
-    const warmupSingleMarket = async (sym: string): Promise<number> => {
+    const warmupSingleMarket = async (
+      sym: string
+    ): Promise<{ candleCount: number; settledAfterPass1: boolean }> => {
       const res = await scanSingleMarket(sym, { warmup: true });
       if (res.cand && aiRunTokenRef.current === token) {
         scanTimestampBySymbolRef.current.set(sym, Date.now());
@@ -1891,7 +1911,10 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         scanResultsRef.current = mergedSingle;
         setScanResults(mergedSingle);
       }
-      return res.candleCount;
+      const settledAfterPass1 =
+        res.candleCount >= MIN_WARMUP_CANDLES ||
+        Boolean(res.candleCount >= 6 && (res.historyPlateaued || res.historyAttempted));
+      return { candleCount: res.candleCount, settledAfterPass1 };
     };
 
     const runLoop = async () => {
@@ -1941,7 +1964,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
             continue;
           }
 
-          // Phase 1: Warm up ALL selected >=84% markets in parallel (simultaneously populating 300-bar history + candidates)
+          // Phase 1: Warm up ALL selected >=84% markets in parallel (simultaneously populating 120-300 bar history + candidates)
           const seedCounts: Record<string, number | undefined> = { ...warmedCandleCountRef.current };
           for (const sym of targets) {
             const cached1m = clientCandleCacheRef.current.get(`${sym}:60`);
@@ -1976,7 +1999,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               );
               if (curPartition.allWarmed || aiRunTokenRef.current !== token) break;
               if (pass === 2) {
-                await sleep(1800);
+                await sleep(1500);
               }
               let wCursor = 0;
               const passList = curPartition.coldSymbols;
@@ -1991,8 +2014,8 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
                     wCursor += 1;
                     if (i >= passList.length) break;
                     const sym = passList[i];
-                    const loadedCount = await warmupSingleMarket(sym);
-                    if (pass === 2 && loadedCount < MIN_WARMUP_CANDLES) {
+                    const { candleCount: loadedCount, settledAfterPass1 } = await warmupSingleMarket(sym);
+                    if ((pass === 1 && settledAfterPass1) || (pass === 2 && loadedCount < MIN_WARMUP_CANDLES)) {
                       warmupSettledSetRef.current.add(sym);
                     }
                     const nextPart = partitionWarmupMarkets(

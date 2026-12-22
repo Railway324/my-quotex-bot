@@ -699,7 +699,7 @@ class PyQuotexConnector:
 
             if needs_backfill:
                 loop_start = time.monotonic()
-                max_budget_sec = 22.0 if deep_history else 5.0
+                max_budget_sec = 9.0 if deep_history else 3.2
 
                 # 1. Try library's get_historical_candles when available and caller didn't ask for an explicit cursor
                 if deep_history and before is None and len(working) < target_bars and hasattr(self._client, "get_historical_candles"):
@@ -707,7 +707,7 @@ class PyQuotexConnector:
                         hist_seconds = min(bounded_limit, 400) * period
                         raw_hist = await asyncio.wait_for(
                             self._client.get_historical_candles(symbol, hist_seconds, period),
-                            timeout=6.0,
+                            timeout=4.2,
                         )
                         hist_norm = normalize_candle_collection(
                             raw_hist,
@@ -725,7 +725,7 @@ class PyQuotexConnector:
                         pass
 
                 # 2. Bounded backward cursor stepping strictly older than earliest known timestamp
-                max_chunks = 24 if deep_history else 6
+                max_chunks = 12 if deep_history else 6
                 earliest_ts: Optional[int] = int(working[0]["time"]) if working else None
                 if before is not None and (earliest_ts is None or before < earliest_ts):
                     cursor_end = int(before)
@@ -745,7 +745,7 @@ class PyQuotexConnector:
                     try:
                         extra_raw = await asyncio.wait_for(
                             self._client.get_candles(symbol, cursor_end, chunk_span_sec, period),
-                            timeout=3.8,
+                            timeout=3.0,
                         )
                     except Exception:
                         break

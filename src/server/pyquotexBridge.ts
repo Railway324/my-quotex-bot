@@ -40,9 +40,9 @@ import { evaluateOtcSignalContract } from '../engine/otcSignalEvaluator.ts';
 import type { Candle, TrendState } from '../engine/types.ts';
 import { getSharedAiKnowledgeSnapshot } from './aiKnowledgeRoutes.ts';
 
-const REQUEST_TIMEOUT_MS = 12_000;
-const HISTORY_TIMEOUT_MS = 28_000;
-const BG_HISTORY_TIMEOUT_MS = 25_000;
+const REQUEST_TIMEOUT_MS = 14_000;
+const HISTORY_TIMEOUT_MS = 14_000;
+const BG_HISTORY_TIMEOUT_MS = 11_000;
 const MERGED_CACHE_TTL_MS = 15_000;
 const PREVIEW_CACHE_TTL_MS = 20_000;
 const HIGH_PRIORITY_CACHE_TTL_MS = 5_000;
@@ -51,10 +51,12 @@ const BACKFILL_COOLDOWN_MS = 18_000;
 const BACKFILL_STEP_DELAY_MS = 750;
 const SHORT_HISTORY_BACKOFF_MS = 25_000;
 const COLD_HISTORY_BACKOFF_MS = 6_500;
+const PLATEAU_BACKFILL_COOLDOWN_MS = 60_000;
 const TARGET_CHART_CANDLES = 300;
 const MAX_CACHED_CANDLES = 420;
-const MAX_UPSTREAM_CANDLE_CONCURRENCY = 2;
-const MAX_QUEUE_WAIT_MS = 24_000;
+// Remote Python service holds a single asyncio _candle_lock; serializing in Node prevents 2nd calls from timing out on lock wait.
+const MAX_UPSTREAM_CANDLE_CONCURRENCY = 1;
+const MAX_QUEUE_WAIT_MS = 28_000;
 const CANDLE_CACHE_FILE = path.resolve(process.cwd(), 'data', 'pyquotex-candle-cache.json');
 
 interface BridgeConfig {
@@ -167,6 +169,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const cleared = historyCache.size;
     historyCache.clear();
     historyInitialTried.clear();
+    historyPlateauUntil.clear();
     shortHistoryRetryAfter.clear();
     backfillQueue.length = 0;
     try {
@@ -181,6 +184,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
 
   const backfillInFlightKeys = new Set<string>();
   const historyInitialTried = new Set<string>();
+  const historyPlateauUntil = new Map<string, number>();
+  let lastForegroundFetchAtMs = 0;
   const backfillQueue: Array<{
     symbol: string;
     marketType: PyQuotexMarketType;
@@ -288,8 +293,13 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     if (backfillTimer) return;
     backfillTimer = setTimeout(() => {
       backfillTimer = null;
-      if (backfillInFlightKeys.size > 0 || activeCandleFetches > 0 || candleWaitQueue.length > 0) {
-        if (backfillQueue.length > 0) pumpBackfillQueue(600);
+      if (
+        backfillInFlightKeys.size > 0 ||
+        activeCandleFetches > 0 ||
+        candleWaitQueue.length > 0 ||
+        Date.now() - lastForegroundFetchAtMs < 4_500
+      ) {
+        if (backfillQueue.length > 0) pumpBackfillQueue(1_000);
         return;
       }
       // Keep the :52..:03 window (pre-entry signal fire + candle close settlement) clear of background backfills
@@ -482,18 +492,25 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
 
       if (merged.length >= targetForPeriod) {
         shortHistoryRetryAfter.delete(cacheKey);
+        historyPlateauUntil.delete(cacheKey);
       } else if (grewHistory && !useTipRefresh) {
         // Keep stepping smoothly right away until we hit target real bars for this timeframe
         shortHistoryRetryAfter.delete(cacheKey);
+        historyPlateauUntil.delete(cacheKey);
         backfillQueue.push({ symbol, marketType, period, cacheKey, refreshOnly: false });
       } else {
         const spec = getMtfSpecByPeriod(period);
         const backoffMs =
-          merged.length < 35
+          merged.length < 35 && normalized.length > 0 && !grewHistory
+            ? PLATEAU_BACKFILL_COOLDOWN_MS
+            : merged.length < 35
             ? COLD_HISTORY_BACKOFF_MS
             : period >= 3600 && merged.length >= 25 && spec
             ? spec.ttlMs
             : SHORT_HISTORY_BACKOFF_MS;
+        if (backoffMs >= PLATEAU_BACKFILL_COOLDOWN_MS) {
+          historyPlateauUntil.set(cacheKey, Date.now() + backoffMs);
+        }
         shortHistoryRetryAfter.set(cacheKey, Date.now() + backoffMs);
       }
     } catch {
@@ -522,29 +539,40 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
   ): Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
     const cacheKey = `${symbol}:${marketType}:${period}`;
     const nowMs = Date.now();
+    lastForegroundFetchAtMs = nowMs;
     const cached = historyCache.get(cacheKey);
     const forceFresh = Boolean(options?.forceFresh);
     const highPriority = Boolean(options?.highPriority);
     const fast = Boolean(options?.fast);
     const preferTipOverHistory = Boolean(options?.preferTipOverHistory);
     const allowBackfill = options?.allowBackfill !== false;
+    const plateauUntil = historyPlateauUntil.get(cacheKey) ?? 0;
+    const isPlateaued = nowMs < plateauUntil;
     const cacheTtl = options?.maxAgeMs ?? (highPriority ? HIGH_PRIORITY_CACHE_TTL_MS : MERGED_CACHE_TTL_MS);
-    const minWarmBars = preferTipOverHistory ? 35 : 200;
+    const minWarmBars = preferTipOverHistory ? 35 : 120;
     const effectiveCacheTtl =
-      !fast && cached && cached.candles.length < minWarmBars && requestedLimit >= 60
+      !fast && !isPlateaued && cached && cached.candles.length < minWarmBars && requestedLimit >= 60
         ? preferTipOverHistory
           ? Math.min(cacheTtl, 2_000)
           : 0
         : cacheTtl;
 
-    // 1. Serve cached candles immediately (fast first paint!) and enqueue deep backfill up to 300 if short
+    const latestCachedBar =
+      cached && cached.candles.length > 0 ? cached.candles[cached.candles.length - 1] : null;
+    const nowSec = Math.floor(nowMs / 1000);
+    const isCachedTailStale = latestCachedBar
+      ? nowSec - latestCachedBar.time > Math.max(period * 2, 140)
+      : true;
+
+    // 1. Serve cached candles immediately only when tail is live-fresh (never serve a STALE dataset during warm-up/scan)
     if (
       !forceFresh &&
       cached &&
       cached.candles.length > 0 &&
+      !isCachedTailStale &&
       (fast || nowMs - cached.updatedAtMs < effectiveCacheTtl)
     ) {
-      if (allowBackfill && cached.candles.length < TARGET_CHART_CANDLES) {
+      if (allowBackfill && !isPlateaued && cached.candles.length < TARGET_CHART_CANDLES) {
         scheduleBackgroundBackfill(symbol, marketType, period, highPriority);
       }
       return buildMergedPayload(
@@ -558,8 +586,9 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       );
     }
 
-    // 2. Single-flight deduplication: share the exact in-flight upstream fetch
-    const existing = inFlightMerged.get(cacheKey);
+    // 2. Single-flight deduplication per fetch tier so fast=1 preloads never hijack full warm-up probes
+    const inFlightKey = `${cacheKey}:${fast ? 'fast' : 'full'}`;
+    const existing = inFlightMerged.get(inFlightKey);
     if (existing && !forceFresh) {
       return existing;
     }
@@ -584,7 +613,9 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         }
         return { ok: false, status: 504, error: 'Live candle queue busy — retrying shortly.' };
       }
+      let upstreamTimedOut = false;
       try {
+        lastForegroundFetchAtMs = Date.now();
         const curCached = historyCache.get(cacheKey);
         const targetForPeriod = getTargetCandlesForPeriod(period);
         const targetForCall = forceFresh
@@ -592,64 +623,112 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           : Math.max(requestedLimit, targetForPeriod);
         const hasWarmAnalysisHistory = Boolean(curCached && curCached.candles.length >= 35);
         const isShortHistory = !curCached || curCached.candles.length < targetForPeriod;
-        // Fetch /candles/history directly whenever a market lacks minimal OHLC depth (<35 bars),
-        // or when the caller didn't restrict to tip-only on a still-short cache.
-        const useDeepHistoryRoute =
-          !forceFresh &&
-          !fast &&
-          (!hasWarmAnalysisHistory || !preferTipOverHistory) &&
-          isShortHistory &&
-          targetForCall >= Math.min(120, targetForPeriod);
+        const alreadyProbed = historyInitialTried.has(cacheKey);
+        const nowPlateau = Date.now() < (historyPlateauUntil.get(cacheKey) ?? 0);
 
         let upstream: { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string };
         const histTimeout = options?.historyTimeoutMs ?? HISTORY_TIMEOUT_MS;
-        if (useDeepHistoryRoute) {
+        let ranDeepHistory = false;
+        if (!forceFresh && !fast && !preferTipOverHistory && !alreadyProbed && isShortHistory) {
+          // Fast warm-up path: fetch /candles?limit=140 first (matches Python primary_count<=150 so full streams exit without chunk loops).
+          // Escalate to /candles/history only if the fast call returned cleanly with < 4 bars in < 4.5s (never stack slow calls).
           historyInitialTried.add(cacheKey);
-          const histQs = new URLSearchParams({
-            symbol,
-            marketType,
-            period: String(period),
-            limit: String(Math.min(Math.max(targetForCall, targetForPeriod) + 20, MAX_CACHED_CANDLES)),
-          });
+          const fastWarmLimit = 140;
+          const fastStartedAt = Date.now();
           upstream = await proxyJson(
-            `/api/pyquotex/candles/history?${histQs.toString()}`,
-            undefined,
-            histTimeout
-          );
-          if (!upstream.ok) {
-            // Fallback to fast tip route so the chart still paints live data
-            const tipQs = new URLSearchParams({
+            `/api/pyquotex/candles?${new URLSearchParams({
               symbol,
               marketType,
               period: String(period),
-              limit: String(Math.min(targetForCall, 120)),
-            });
-            upstream = await proxyJson(`/api/pyquotex/candles?${tipQs.toString()}`, undefined, REQUEST_TIMEOUT_MS);
-          }
-        } else {
-          const tipLimit = forceFresh
-            ? targetForCall
-            : preferTipOverHistory
-            ? isShortHistory
-              ? 60
-              : 35
-            : isShortHistory
-            ? 120
-            : 35;
-          const qs = new URLSearchParams({
-            symbol,
-            marketType,
-            period: String(period),
-            limit: String(tipLimit),
-          });
-          upstream = await proxyJson(
-            `/api/pyquotex/candles?${qs.toString()}`,
+              limit: String(fastWarmLimit),
+            }).toString()}`,
             undefined,
             REQUEST_TIMEOUT_MS
           );
+          const fastElapsedMs = Date.now() - fastStartedAt;
+          if (!upstream.ok && upstream.error.toLowerCase().includes('timed out')) {
+            upstreamTimedOut = true;
+          }
+          const fastArr = upstream.ok && Array.isArray(upstream.data.candles) ? upstream.data.candles : [];
+          if (upstream.ok && fastArr.length < 4 && fastElapsedMs < 4_500) {
+            ranDeepHistory = true;
+            const histFallback = await proxyJson(
+              `/api/pyquotex/candles/history?${new URLSearchParams({
+                symbol,
+                marketType,
+                period: String(period),
+                limit: String(Math.min(Math.max(targetForCall, targetForPeriod) + 20, MAX_CACHED_CANDLES)),
+              }).toString()}`,
+              undefined,
+              Math.min(histTimeout, 8_500)
+            );
+            if (histFallback.ok) {
+              upstream = histFallback;
+            } else if (histFallback.error.toLowerCase().includes('timed out')) {
+              upstreamTimedOut = true;
+            }
+          }
+        } else {
+          const useDeepHistoryRoute =
+            !forceFresh &&
+            !fast &&
+            !nowPlateau &&
+            (!hasWarmAnalysisHistory || !preferTipOverHistory) &&
+            isShortHistory &&
+            targetForCall >= Math.min(120, targetForPeriod);
+
+          if (useDeepHistoryRoute) {
+            ranDeepHistory = true;
+            historyInitialTried.add(cacheKey);
+            const histQs = new URLSearchParams({
+              symbol,
+              marketType,
+              period: String(period),
+              limit: String(Math.min(Math.max(targetForCall, targetForPeriod) + 20, MAX_CACHED_CANDLES)),
+            });
+            upstream = await proxyJson(
+              `/api/pyquotex/candles/history?${histQs.toString()}`,
+              undefined,
+              histTimeout
+            );
+            if (!upstream.ok && upstream.error.toLowerCase().includes('timed out')) {
+              upstreamTimedOut = true;
+            }
+            if (!upstream.ok && !upstreamTimedOut && upstream.status !== 400) {
+              const tipQs = new URLSearchParams({
+                symbol,
+                marketType,
+                period: String(period),
+                limit: String(Math.min(targetForCall, 120)),
+              });
+              upstream = await proxyJson(`/api/pyquotex/candles?${tipQs.toString()}`, undefined, 7_500);
+            }
+          } else {
+            const tipLimit = forceFresh
+              ? targetForCall
+              : nowPlateau || preferTipOverHistory
+              ? isShortHistory
+                ? 45
+                : 35
+              : isShortHistory
+              ? 120
+              : 35;
+            const qs = new URLSearchParams({
+              symbol,
+              marketType,
+              period: String(period),
+              limit: String(tipLimit),
+            });
+            upstream = await proxyJson(
+              `/api/pyquotex/candles?${qs.toString()}`,
+              undefined,
+              REQUEST_TIMEOUT_MS
+            );
+          }
         }
 
         if (!upstream.ok) {
+          shortHistoryRetryAfter.set(cacheKey, Date.now() + COLD_HISTORY_BACKOFF_MS);
           if (
             !forceFresh &&
             curCached &&
@@ -682,8 +761,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           limit: MAX_CACHED_CANDLES,
         });
 
-        // If tip route succeeded but returned too few bars for valid strategy analysis (<30), recover immediately via deep history
-        if (!forceFresh && !fast && !useDeepHistoryRoute && merged.length < 30 && targetForCall >= 60) {
+        // If tip route succeeded cleanly on an unprobed short cache (<10 bars), recover immediately via deep history
+        if (!forceFresh && !fast && !ranDeepHistory && !alreadyProbed && merged.length < 10 && targetForCall >= 60) {
           historyInitialTried.add(cacheKey);
           const recoveryQs = new URLSearchParams({
             symbol,
@@ -724,16 +803,22 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           historyCache.set(cacheKey, {
             fetchedAtMs: merged.length >= targetForPeriod ? Date.now() : (curCached?.fetchedAtMs ?? Date.now()),
             updatedAtMs: Date.now(),
-            lastBackfillAttemptMs: useDeepHistoryRoute ? Date.now() - BACKFILL_COOLDOWN_MS + BACKFILL_STEP_DELAY_MS : (curCached?.lastBackfillAttemptMs ?? 0),
+            lastBackfillAttemptMs: ranDeepHistory ? Date.now() - BACKFILL_COOLDOWN_MS + BACKFILL_STEP_DELAY_MS : (curCached?.lastBackfillAttemptMs ?? 0),
             candles: merged,
             lastData: upstream.data,
           });
         }
 
-        if (allowBackfill && !forceFresh && merged.length < targetForPeriod) {
-          needsBackfillAfterRelease = true;
-        } else if (merged.length >= targetForPeriod) {
+        const didDeepProbe = ranDeepHistory || historyInitialTried.has(cacheKey);
+        if (merged.length >= targetForPeriod) {
           shortHistoryRetryAfter.delete(cacheKey);
+          historyPlateauUntil.delete(cacheKey);
+        } else if (didDeepProbe && merged.length >= 6 && merged.length < 35) {
+          // Broker currently caps cold history to ~6-34 bars; avoid spinning every 6.5s for zero gain
+          historyPlateauUntil.set(cacheKey, Date.now() + PLATEAU_BACKFILL_COOLDOWN_MS);
+          shortHistoryRetryAfter.set(cacheKey, Date.now() + PLATEAU_BACKFILL_COOLDOWN_MS);
+        } else if (allowBackfill && !forceFresh && merged.length < targetForPeriod) {
+          needsBackfillAfterRelease = true;
         }
 
         return buildMergedPayload(
@@ -746,8 +831,12 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           normalized.length
         );
       } finally {
+        if (upstreamTimedOut) {
+          // Brief pause before releasing single-flight slot so remote Python's _candle_lock drains cleanly
+          await new Promise((r) => setTimeout(r, 1_500));
+        }
         releaseCandleSlot();
-        inFlightMerged.delete(cacheKey);
+        inFlightMerged.delete(inFlightKey);
         if (needsBackfillAfterRelease) {
           scheduleBackgroundBackfill(symbol, marketType, period, highPriority);
         } else if (backfillQueue.length > 0) {
@@ -756,7 +845,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       }
     })();
 
-    inFlightMerged.set(cacheKey, work);
+    inFlightMerged.set(inFlightKey, work);
     return work;
   }
 
@@ -1416,17 +1505,22 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       : 68;
     const isWarmup = req.query.warmup === '1' || req.query.warmup === 'true';
 
+    const previewCacheKey = `${check.symbol}:${check.marketType}:${period}`;
     const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 320, {
       maxAgeMs: isWarmup ? 45_000 : PREVIEW_CACHE_TTL_MS,
       preferTipOverHistory: !isWarmup,
       highPriority: isWarmup,
-      allowBackfill: true,
-      historyTimeoutMs: isWarmup ? 18_000 : 14_000,
+      allowBackfill: !isWarmup,
+      historyTimeoutMs: isWarmup ? 10_500 : 12_000,
     });
+    const historyAttempted = historyInitialTried.has(previewCacheKey);
+    const historyPlateaued = Date.now() < (historyPlateauUntil.get(previewCacheKey) ?? 0);
     if (!upstream.ok) {
       res.json({
         ok: false,
         engineBlocked: true,
+        historyAttempted,
+        historyPlateaued,
         qualityStatus: 'SERVICE_UNREACHABLE',
         error: upstream.error,
       });
@@ -1456,8 +1550,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       nowSec,
     });
 
-    // If older historical bars contain a gap, extract the latest strictly contiguous gap-free tail (>=25 bars)
-    if (!converted.ok && converted.validation.qualityStatus === 'INCOMPLETE_GAPS' && normalized.length >= 25) {
+    // If older historical bars contain a gap, extract the latest strictly contiguous gap-free tail (>=10 bars)
+    if (!converted.ok && converted.validation.qualityStatus === 'INCOMPLETE_GAPS' && normalized.length >= 10) {
       let tailStart = normalized.length - 1;
       while (
         tailStart > 0 &&
@@ -1466,7 +1560,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         tailStart -= 1;
       }
       const contiguousTail = normalized.slice(tailStart);
-      if (contiguousTail.length >= 25) {
+      if (contiguousTail.length >= 10) {
         const tailConverted = toEngineCandlesFromPyQuotex({
           symbol: check.symbol,
           marketType: check.marketType,
@@ -1500,6 +1594,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         ok: false,
         engineBlocked: true,
         candleCount: normalized.length,
+        historyAttempted,
+        historyPlateaued,
         qualityStatus: converted.validation.qualityStatus,
         validation: converted.validation,
         structure,
@@ -1516,7 +1612,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       period,
       nowSec,
       recvMs,
-      true
+      !isWarmup
     );
 
     const card = analyzeOtcMarket({
@@ -1614,6 +1710,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       engineBlocked: false,
       engineModified: false,
       candleCount: converted.candles.length,
+      historyAttempted,
+      historyPlateaued,
       currentPrice: latestClose,
       latestCandleOpen: latestBar?.open ?? null,
       previousCandleClose: prevBar?.close ?? null,

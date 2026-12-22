@@ -364,9 +364,9 @@ test('5-minute post-signal scan pause stays active for 5 minutes after signal th
 });
 
 test('partitionWarmupMarkets & scheduler wait until >=84% markets are warmed before allowing signal emission', () => {
-  assert.equal(MIN_WARMUP_CANDLES, 200);
+  assert.equal(MIN_WARMUP_CANDLES, 120);
   const targets = ['EURUSD_otc', 'CHFJPY_otc', 'EURJPY_otc'];
-  const p1 = partitionWarmupMarkets(targets, { EURUSD_otc: 300, CHFJPY_otc: 24, EURJPY_otc: 0 });
+  const p1 = partitionWarmupMarkets(targets, { EURUSD_otc: 180, CHFJPY_otc: 24, EURJPY_otc: 0 });
   assert.equal(p1.allWarmed, false);
   assert.equal(p1.readyCount, 1);
   assert.deepEqual(p1.coldSymbols, ['CHFJPY_otc', 'EURJPY_otc']);
@@ -386,7 +386,7 @@ test('partitionWarmupMarkets & scheduler wait until >=84% markets are warmed bef
   });
   assert.equal(blockedDuringWarmup.action, 'WAIT');
 
-  const p2 = partitionWarmupMarkets(targets, { EURUSD_otc: 300, CHFJPY_otc: 300, EURJPY_otc: 300 });
+  const p2 = partitionWarmupMarkets(targets, { EURUSD_otc: 180, CHFJPY_otc: 150, EURJPY_otc: 160 });
   assert.equal(p2.allWarmed, true);
   assert.equal(p2.readyCount, 3);
 

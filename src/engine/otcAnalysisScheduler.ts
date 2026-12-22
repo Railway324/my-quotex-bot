@@ -7,7 +7,7 @@ export const EARLY_HIGH_ACCURACY_MIN_SCORE = 80;
 export const MIN_PAYOUT_THRESHOLD = 78; // Markets <= 77% are excluded from scan
 export const AUTO_SCAN_START_MIN_PAYOUT = 84; // Auto scan includes all open markets >= 84%
 export const POST_SIGNAL_PAUSE_MS = 5 * 60 * 1000; // 5-minute scan pause after each signal
-export const MIN_WARMUP_CANDLES = 200; // Minimum 1m candles per >=84% market before analysis begins
+export const MIN_WARMUP_CANDLES = 120; // Minimum 1m candles per >=84% market before analysis begins (2h depth)
 export const AUTO_RESELECT_MARKET_COUNT = 8;
 export const MTG_STAKE_MULTIPLIER = 2.2;
 const DEFAULT_LOSS_COOLDOWN_MS = 15 * 60 * 1000;
