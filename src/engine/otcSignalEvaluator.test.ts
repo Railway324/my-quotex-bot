@@ -188,4 +188,63 @@ test('strictLiveMode stays silent (signal=null) when calibrated probability is n
   assert.equal(withCalibrated.calibrated_win_probability, 0.62);
   // EV = 0.62 * 0.80 - 0.38 = 0.496 - 0.38 = 0.116
   assert.equal(withCalibrated.expected_value, 0.116);
+
+  // Legacy 15m single-loss cooldown must NOT block evaluator decisions when AI Labs is authoritative
+  const withLegacyCooldown = evaluateOtcSignalContract({
+    asset: 'EURUSD_otc',
+    marketType: 'OTC',
+    marketActive: true,
+    candles,
+    periodSec: 60,
+    serverNowMs: nowSec * 1000,
+    payoutPct: 80,
+    minEvidenceScore: 50,
+    aiKnowledge: {
+      version: 2,
+      updatedAtMs: nowSec * 1000,
+      totalVerified: 1,
+      wins: 0,
+      losses: 1,
+      draws: 0,
+      directWins: 0,
+      mtgWins: 0,
+      winRate: 0,
+      directWinRate: 0,
+      totalNetPnl: -1,
+      currentStreak: -1,
+      maxWinStreak: 0,
+      maxLossStreak: 1,
+      processedSignalIds: ['x1'],
+      setupStats: {},
+      zoneTrendStats: {},
+      hourStatsUtc6: {},
+      modeStats: {},
+      volatilityStats: {},
+      confidenceBuckets: {},
+      lossReasonCounts: {},
+      symbolProfiles: {
+        EURUSD_otc: {
+          symbol: 'EURUSD_otc',
+          marketName: 'EUR/USD (OTC)',
+          wins: 0,
+          losses: 1,
+          winRate: 0,
+          bestSetup: null,
+          avoidSetups: ['TREND_CONTINUATION'],
+          marketCooldownUntilMs: nowSec * 1000 + 600_000,
+          weakHoursUtc6: [],
+          bestZone: null,
+          lastUpdatedAtMs: nowSec * 1000,
+        },
+      },
+      recentLossLessons: [],
+      recentEvents: [],
+      learnedRules: [],
+      latestPlanNote: '',
+    },
+  });
+  assert.equal(
+    withLegacyCooldown.rejection_reasons.includes('PAIR_15M_LOSS_COOLDOWN_ACTIVE'),
+    false
+  );
 });

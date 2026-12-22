@@ -902,27 +902,38 @@ export function evaluateAllNineteenStrategies(
     }
   }
 
-  // 15. Multi-Timeframe Confirmation (1m/5m/15m/30m coherence — supports healthy trends without triggering overextended OTC chases)
+  // 15. Multi-Timeframe Confirmation (1m/5m/15m/30m/1h/4h coherence — supports healthy trends without triggering overextended OTC chases)
   {
-    const tfList: TrendState[] = [trends['1m'], trends['5m'], trends['15m'], trends['30m']];
+    const tfList: TrendState[] = [
+      trends['1m'],
+      trends['5m'],
+      trends['15m'],
+      trends['30m'],
+      trends['1h'],
+      trends['4h'],
+    ];
     const bullCount = tfList.filter((t) => t === 'BULLISH').length;
     const bearCount = tfList.filter((t) => t === 'BEARISH').length;
     if (
       ind.rsi9 >= 36 &&
       ind.rsi9 <= 62 &&
-      (bullCount >= 3 || (bullCount >= 2 && bearCount === 0 && trends['1m'] === 'BULLISH'))
+      ((bullCount >= 3 && bearCount <= 1) ||
+        bullCount >= 4 ||
+        (bullCount >= 2 && bearCount === 0 && trends['1m'] === 'BULLISH'))
     ) {
-      const conf = bullCount >= 3 ? 82 : 75;
-      evals.push(makeEval('multi_timeframe_confirmation', 'UP', conf, conf, [`${bullCount}/4 timeframes BULLISH with healthy RSI`], [], statsMap));
+      const conf = bullCount >= 4 ? 86 : bullCount >= 3 ? 82 : 75;
+      evals.push(makeEval('multi_timeframe_confirmation', 'UP', conf, conf, [`${bullCount}/6 timeframes BULLISH with healthy RSI`], [], statsMap));
     } else if (
       ind.rsi9 >= 38 &&
       ind.rsi9 <= 64 &&
-      (bearCount >= 3 || (bearCount >= 2 && bullCount === 0 && trends['1m'] === 'BEARISH'))
+      ((bearCount >= 3 && bullCount <= 1) ||
+        bearCount >= 4 ||
+        (bearCount >= 2 && bullCount === 0 && trends['1m'] === 'BEARISH'))
     ) {
-      const conf = bearCount >= 3 ? 82 : 75;
-      evals.push(makeEval('multi_timeframe_confirmation', 'DOWN', conf, conf, [`${bearCount}/4 timeframes BEARISH with healthy RSI`], [], statsMap));
+      const conf = bearCount >= 4 ? 86 : bearCount >= 3 ? 82 : 75;
+      evals.push(makeEval('multi_timeframe_confirmation', 'DOWN', conf, conf, [`${bearCount}/6 timeframes BEARISH with healthy RSI`], [], statsMap));
     } else {
-      evals.push(makeEval('multi_timeframe_confirmation', 'NEUTRAL', 30, 35, [], ['Mixed or extended 1m/5m/15m/30m alignment'], statsMap));
+      evals.push(makeEval('multi_timeframe_confirmation', 'NEUTRAL', 30, 35, [], ['Mixed or extended 1m-4h multi-timeframe alignment'], statsMap));
     }
   }
 
@@ -1279,9 +1290,12 @@ export function analyzeOtcMarket(input: AnalyzeMarketInput): MarketAnalysisCard 
           (ind.continuationRate25 >= 0.5 ? 6 : ind.continuationRate25 < 0.42 ? -8 : 0) -
           ind.dojiCount10 * 5 -
           Math.max(0, ind.colorFlips10 - (ind.continuationRate25 >= 0.46 ? 5 : 4)) * 4 +
-          (trends['1m'] !== 'RANGING' ? 6 : 0) +
-          (trends['5m'] !== 'RANGING' ? 10 : 0) +
-          (trends['15m'] !== 'RANGING' ? 6 : 0) +
+          (trends['1m'] !== 'RANGING' ? 5 : 0) +
+          (trends['5m'] !== 'RANGING' ? 9 : 0) +
+          (trends['15m'] !== 'RANGING' ? 5 : 0) +
+          (trends['30m'] !== 'RANGING' ? 3 : 0) +
+          (trends['1h'] !== 'RANGING' ? 2 : 0) +
+          (trends['4h'] !== 'RANGING' ? 2 : 0) +
           (ind.fvgState === 'BULLISH_FVG_MAGNET' || ind.fvgState === 'BEARISH_FVG_MAGNET' ? 5 : 0)
       )
     )
@@ -1329,18 +1343,26 @@ export function analyzeOtcMarket(input: AnalyzeMarketInput): MarketAnalysisCard 
 
   // 100-point balanced scoring model
   const strategyPts = Math.min(46, (dominantEvidence / 100) * 35 + Math.min(11, dominantConfirming.length * 2.6));
+  const allTrends: TrendState[] = [
+    trends['1m'],
+    trends['5m'],
+    trends['15m'],
+    trends['30m'],
+    trends['1h'],
+    trends['4h'],
+  ];
   const tfMatches =
     bias === 'UP'
-      ? [trends['1m'], trends['5m'], trends['15m'], trends['30m']].filter((t) => t === 'BULLISH').length
+      ? allTrends.filter((t) => t === 'BULLISH').length
       : bias === 'DOWN'
-      ? [trends['1m'], trends['5m'], trends['15m'], trends['30m']].filter((t) => t === 'BEARISH').length
+      ? allTrends.filter((t) => t === 'BEARISH').length
       : 0;
   const tfPts =
     bias === 'NEUTRAL'
       ? 4
       : isReversalSetup
-      ? 8 + Math.min(8, tfMatches * 2.5)
-      : 6 + tfMatches * 3.2;
+      ? 8 + Math.min(8, tfMatches * 2.0)
+      : 6 + Math.min(13, tfMatches * 2.4);
 
   const candleStrength = Math.round(
     Math.min(
@@ -1466,6 +1488,20 @@ export function analyzeOtcMarket(input: AnalyzeMarketInput): MarketAnalysisCard 
   const midrangePenalty =
     midrangeEval && midrangeEval.direction === 'NEUTRAL' && midrangeEval.confidence >= 75 ? 14 : 0;
 
+  const opposingHtfNames = (['15m', '30m', '1h', '4h'] as const).filter((tfKey) =>
+    (bias === 'UP' && trends[tfKey] === 'BEARISH') ||
+    (bias === 'DOWN' && trends[tfKey] === 'BULLISH')
+  );
+  const macroHtfPenalty =
+    opposingHtfNames.length >= 2
+      ? isReversalSetup
+        ? Math.min(6, opposingHtfNames.length * 2)
+        : Math.min(10, opposingHtfNames.length * 3)
+      : 0;
+  if (bias !== 'NEUTRAL' && opposingHtfNames.length >= 2) {
+    contradictions.push(`Opposes ${opposingHtfNames.join('/')} higher-timeframe direction`);
+  }
+
   const macroOpposes =
     (bias === 'UP' && trends['5m'] === 'BEARISH') ||
     (bias === 'DOWN' && trends['5m'] === 'BULLISH');
@@ -1487,6 +1523,7 @@ export function analyzeOtcMarket(input: AnalyzeMarketInput): MarketAnalysisCard 
       conflictPenalty -
       midrangePenalty -
       macroPenalty -
+      macroHtfPenalty -
       t15Penalty -
       overextPenalty -
       unconfirmedBreakPenalty -

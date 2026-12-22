@@ -18,7 +18,6 @@ import type { OtcBlueprintSnapshot } from '../engine/otcBlueprintEngine';
 import {
   createInitialAiKnowledgeState,
   diagnoseLossCauseDetailed,
-  evaluateAiKnowledgePlan,
   learnFromSettledSignal,
   mergeAiKnowledgeStates,
   normalizeAiKnowledgeState,
@@ -29,20 +28,25 @@ import {
 import { evaluateAssistCandidate } from '../engine/selfLearningCore';
 import type { SelfLearningAssistProfile } from '../engine/selfLearningTypes';
 import {
-  AUTO_RESELECT_MARKET_COUNT,
+  AUTO_SCAN_START_MIN_PAYOUT,
   MIN_PAYOUT_THRESHOLD,
+  MIN_WARMUP_CANDLES,
+  POST_SIGNAL_PAUSE_MS,
   TEN_MIN_WINDOW_MS,
   computeWallClockTenMinWindow,
   createOtcSignalRecord,
   evaluateWallClockScheduler,
   filterMarketsByMinPayout,
+  formatCountdown,
   hasPendingResultTimedOut,
   hasSignalSettledStateChanged,
   isSignalCyclePaused,
+  partitionWarmupMarkets,
+  pickAllMarketsAbovePayout,
   resolveUnverifiablePendingSignal,
-  selectReplenishmentMarkets,
   settleOtcSignal,
   summarizeAccountPerformance,
+  syncAutoScanMarkets,
   type MarketScanCandidate,
 } from '../engine/otcAnalysisScheduler';
 import {
@@ -143,7 +147,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   );
   const [scanResults, setScanResults] = useState<Record<string, MarketScanCandidate>>({});
   const [scanNote, setScanNote] = useState<string>(
-    'Select ≥77% markets in Signals and tap Start Ai auto Signal.'
+    'Tap Start Ai auto Signal to scan all ≥84% payout markets.'
   );
   const [dismissedSignalIds, setDismissedSignalIds] = useState<Record<string, boolean>>({});
   const [recentSettledSignal, setRecentSettledSignal] = useState<SavedOtcSignal | null>(null);
@@ -153,6 +157,9 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   const lastBlockIdRef = useRef<number>(-1);
   const scanResultsRef = useRef<Record<string, MarketScanCandidate>>({});
   const scanTimestampBySymbolRef = useRef<Map<string, number>>(new Map());
+  const warmedCandleCountRef = useRef<Record<string, number | undefined>>({});
+  const warmupSettledSetRef = useRef<Set<string>>(new Set());
+  const warmupProgressRef = useRef<{ ready: number; total: number } | null>(null);
   const signalsRef = useRef<SavedOtcSignal[]>([]);
   const selectedSymbolsRef = useRef<string[]>([]);
   const focusedSymbolRef = useRef<string>('');
@@ -452,15 +459,8 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     return () => clearTimeout(id);
   }, [user.uid, focusedSymbol, period, marketType, mtgEnabled, language]);
 
-  const getCooldownUntilMap = useCallback((): Record<string, number | undefined> => {
-    const out: Record<string, number | undefined> = {};
-    for (const [sym, prof] of Object.entries(aiKnowledgeRef.current.symbolProfiles)) {
-      if (typeof prof.marketCooldownUntilMs === 'number' && prof.marketCooldownUntilMs > 0) {
-        out[sym] = prof.marketCooldownUntilMs;
-      }
-    }
-    return out;
-  }, []);
+  // Legacy 15m single-loss pair cooldowns are retired so AI Labs exclusively governs adaptive scoring & rules
+  const getCooldownUntilMap = useCallback((): Record<string, number | undefined> => ({}), []);
 
   // Poll PyQuotex status and live markets catalogue + enforce auto-deselect < 77% payout
   const fetchStatusAndMarkets = useCallback(async () => {
@@ -484,32 +484,36 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         setRealMarkets(nextReal);
 
         const combinedPool = [...nextOtc, ...nextReal];
-        if (combinedPool.length > 0 && selectedSymbolsRef.current.length > 0) {
-          const { kept, dropped } = filterMarketsByMinPayout(
-            selectedSymbolsRef.current,
-            combinedPool,
-            MIN_PAYOUT_THRESHOLD
-          );
-          if (dropped.length > 0) {
-            const activePool = marketTypeRef.current === 'OTC' ? nextOtc : nextReal;
-            const nextSelected = aiRunningRef.current
-              ? selectReplenishmentMarkets(
-                  activePool.length > 0 ? activePool : combinedPool,
-                  kept,
-                  getCooldownUntilMap(),
-                  Date.now(),
-                  Math.max(AUTO_RESELECT_MARKET_COUNT, kept.length),
-                  MIN_PAYOUT_THRESHOLD
-                )
-              : kept;
-            setSelectedSymbols(nextSelected);
-            selectedSymbolsRef.current = nextSelected;
-            const droppedNames = dropped.map((d) => d.name).slice(0, 3).join(', ');
-            setScanNote(
-              aiRunningRef.current
-                ? `Auto-swapped (<77% / Closed): ${droppedNames}`
-                : `Auto-deselected (<77% / Closed): ${droppedNames}`
+        if (combinedPool.length > 0) {
+          const activePool = marketTypeRef.current === 'OTC' ? nextOtc : nextReal;
+          if (aiRunningRef.current) {
+            const { next, droppedNames } = syncAutoScanMarkets(
+              activePool.length > 0 ? activePool : combinedPool,
+              selectedSymbolsRef.current,
+              MIN_PAYOUT_THRESHOLD,
+              AUTO_SCAN_START_MIN_PAYOUT
             );
+            const cur = selectedSymbolsRef.current;
+            const changed = next.length !== cur.length || next.some((s, i) => s !== cur[i]);
+            if (changed) {
+              setSelectedSymbols(next);
+              selectedSymbolsRef.current = next;
+              if (droppedNames.length > 0) {
+                setScanNote(`Excluded (≤77% / Closed): ${droppedNames.slice(0, 3).join(', ')}`);
+              }
+            }
+          } else if (selectedSymbolsRef.current.length > 0) {
+            const { kept, dropped } = filterMarketsByMinPayout(
+              selectedSymbolsRef.current,
+              combinedPool,
+              MIN_PAYOUT_THRESHOLD
+            );
+            if (dropped.length > 0) {
+              setSelectedSymbols(kept);
+              selectedSymbolsRef.current = kept;
+              const droppedNames = dropped.map((d) => d.name).slice(0, 3).join(', ');
+              setScanNote(`Auto-deselected (≤77% / Closed): ${droppedNames}`);
+            }
           }
         }
       }
@@ -547,7 +551,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
       try {
         const previewCtrl = new AbortController();
-        const previewTimer = setTimeout(() => previewCtrl.abort(), 15_000);
+        const previewTimer = setTimeout(() => previewCtrl.abort(), 24_000);
         const previewRes = await fetch(
           `/api/pyquotex/analyze-preview?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&minConfidence=64&payout=${encodeURIComponent(String(payout))}`,
           { cache: 'no-store', signal: previewCtrl.signal }
@@ -681,21 +685,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         const trendContext = pat?.trendContext ?? data.structure.trend;
         const volatilityRegime = pat?.volatilityRegime ?? 'HEALTHY';
 
-        const nowMsForPlan = Date.now();
-        const nowSec = Math.floor(nowMsForPlan / 1000);
-        const targetEntrySec = Math.floor(nowSec / 60) * 60 + 60;
         const bp = data.blueprint;
-        const aiPlan = evaluateAiKnowledgePlan(aiKnowledgeRef.current, {
-          symbol: sym,
-          setupType,
-          snrZone,
-          trendContext,
-          volatilityRegime,
-          mode: 'AUTO_AI',
-          entryTimeSec: targetEntrySec,
-          payoutPct: payout,
-          nowMs: nowMsForPlan,
-        });
         const slAssist = evaluateAssistCandidate(selfLearningProfileRef.current, {
           symbol: sym,
           marketType: inferredType,
@@ -718,9 +708,29 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           if (topConfirmedPat) bpConfirmations.push(topConfirmedPat.name);
         }
 
+        const mtfList = Array.isArray(data.mtfStatus) ? data.mtfStatus : [];
+        const targetMtfTrend = resolvedDirection === 'CALL' ? 'BULLISH' : resolvedDirection === 'PUT' ? 'BEARISH' : null;
+        const oppMtfTrend = resolvedDirection === 'CALL' ? 'BEARISH' : resolvedDirection === 'PUT' ? 'BULLISH' : null;
+        const alignedTfs = targetMtfTrend
+          ? mtfList.filter((tf) => tf.sufficientForTrend && tf.trend === targetMtfTrend).map((tf) => tf.label)
+          : [];
+        const opposedHtfLabels = oppMtfTrend
+          ? mtfList.filter((tf) => tf.period > 60 && tf.sufficientForTrend && tf.trend === oppMtfTrend).map((tf) => tf.label)
+          : [];
+        if (alignedTfs.length >= 2) {
+          bpConfirmations.push(`MTF ${alignedTfs.length}/6 (${alignedTfs.join('·')})`);
+        }
+
         const mergedWithBpConfirmations = Array.from(
           new Set([...mergedConfirmations, ...bpConfirmations])
         ).slice(0, 6);
+
+        const mergedContradictions = Array.from(
+          new Set([
+            ...(data.analysis.contradictions ?? []),
+            ...(opposedHtfLabels.length >= 2 ? [`HTF opposing (${opposedHtfLabels.join('/')})`] : []),
+          ])
+        );
 
         const mergedTrapWarnings = Array.from(
           new Set([
@@ -740,10 +750,16 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           data.analysis.validForSignal ||
           Boolean(pat && !pat.blockedByTrap && patDir !== 'WAIT' && pat.confidence >= 74);
 
-        const combinedScoreDelta = Math.max(-28, Math.min(18, aiPlan.scoreDelta + slAssist.scoreDelta));
-        const combinedAvoid = aiPlan.avoid || slAssist.avoid;
-        const combinedAvoidReason = slAssist.avoidReason ?? aiPlan.avoidReason;
-        const combinedPlan = [aiPlan.planSummary, slAssist.summary].filter(Boolean).join(' · ') || undefined;
+        const combinedScoreDelta = slAssist.scoreDelta;
+        const combinedAvoid = slAssist.avoid;
+        const combinedAvoidReason = slAssist.avoidReason;
+        const combinedPlan = slAssist.summary ?? `${setupType} · ${snrZone.replace(/_/g, ' ')} (${trendContext})`;
+        if (typeof data.candleCount === 'number' && data.candleCount > 0) {
+          warmedCandleCountRef.current[sym] = Math.max(
+            warmedCandleCountRef.current[sym] ?? 0,
+            data.candleCount
+          );
+        }
 
         return {
           cand: {
@@ -761,7 +777,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
                 ? data.structure.lastBreak
                 : null,
             confirmations: mergedWithBpConfirmations,
-            contradictions: data.analysis.contradictions ?? [],
+            contradictions: mergedContradictions,
             rejectionReason: pat?.blockedByTrap
               ? pat.trapWarnings[0] ?? 'OTC Trap avoided'
               : bp?.hardVetoes.length
@@ -786,6 +802,23 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
             knowledgePlan: combinedPlan,
             blueprintDirection: bp?.direction,
             mtfStatus: Array.isArray(data.mtfStatus) ? data.mtfStatus : undefined,
+            marketQuality:
+              pat?.blockedByTrap || (bp?.hardVetoes.length ?? 0) > 0 || bp?.volatility.state === 'EXTREME'
+                ? 'NOISY'
+                : bp?.dataQualityStatus === 'VALID' &&
+                  bp.conflictScore < 0.35 &&
+                  volatilityRegime !== 'HIGH' &&
+                  data.analysis.validForSignal
+                ? 'CLEAN'
+                : 'ACCEPTABLE',
+            momentumLabel:
+              typeof data.analysis.indicators?.macdHistogram === 'number'
+                ? data.analysis.indicators.macdHistogram > 0
+                  ? 'BULLISH'
+                  : data.analysis.indicators.macdHistogram < 0
+                  ? 'BEARISH'
+                  : 'NEUTRAL'
+                : data.structure.trend,
             blueprintScore: bp?.heuristicScore,
             blueprintConflictScore: bp?.conflictScore,
             blueprintAlignedGroups: bp?.alignedGroupCount,
@@ -850,12 +883,12 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     }
   }, [selectedSymbols, focusedSymbol]);
 
-  // Background preloader: 1 calm sequential worker keeps candle charts warm for all 8 selected markets
-  // without starving the focused chart or choking Render's single PyQuotex socket
+  // Background preloader: 1 calm sequential worker keeps candle charts warm for top selected markets
+  // without starving the focused chart or choking PyQuotex's single socket
   useEffect(() => {
     if (!status?.connected || selectedSymbols.length === 0) return;
     let cancelled = false;
-    const targets = selectedSymbols.slice(0, AUTO_RESELECT_MARKET_COUNT);
+    const targets = selectedSymbols.slice(0, 10);
 
     const preloadBatch = async () => {
       if (preloadInFlightRef.current || cancelled || aiRunningRef.current) return;
@@ -904,6 +937,12 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               structure: data.structure ?? existing?.structure ?? null,
               fetchedAtMs: Date.now(),
             });
+            if (period === 60) {
+              warmedCandleCountRef.current[sym] = Math.max(
+                warmedCandleCountRef.current[sym] ?? 0,
+                nextBars.length
+              );
+            }
           } catch {
             // Ignore transient preload failure; next cycle retries cleanly
           }
@@ -938,7 +977,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         const res = await fetch(
           `/api/pyquotex/candles?symbol=${encodeURIComponent(focusedSymbol)}&marketType=${inferredType}&period=${period}&limit=300&priority=high${
             needsDeepHistory ? '&backfill=1' : ''
-          }${!hasCached ? '&fast=1' : ''}`,
+          }${!hasCached && !silent ? '&fast=1' : ''}`,
           { cache: 'no-store' }
         );
         const data = (await res.json()) as {
@@ -971,6 +1010,12 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
             structure: data.structure ?? null,
             fetchedAtMs: Date.now(),
           });
+          if (period === 60) {
+            warmedCandleCountRef.current[focusedSymbol] = Math.max(
+              warmedCandleCountRef.current[focusedSymbol] ?? 0,
+              next.length
+            );
+          }
           return next;
         });
         setChartStructure(data.structure ?? null);
@@ -1026,7 +1071,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     }
 
     void loadFocusedCandles(Boolean(cached));
-    const pollMs = !cached || cached.candles.length < 120 ? 6_000 : 10_000;
+    const pollMs = !cached || cached.candles.length < 280 ? 3_500 : 10_000;
     const id = setInterval(() => void loadFocusedCandles(true), pollMs);
     return () => clearInterval(id);
   }, [focusedSymbol, period, loadFocusedCandles]);
@@ -1423,38 +1468,39 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       setRecentSettledSignal(settled);
       const isUnverified = Boolean(settled.resultUnverified);
       const nowTriggerMs = Date.now();
-      const holdUntil = nowTriggerMs + (isUnverified ? 1200 : 2500);
-      resultResumeAtMsRef.current = holdUntil;
-      setResultResumeAtMs(holdUntil);
-
-      // Select top eligible non-cooldown markets (automatically excludes any market on 15m loss cooldown)
-      const activePool = marketTypeRef.current === 'OTC' ? otcMarketsRef.current : realMarketsRef.current;
-      const top8 = selectReplenishmentMarkets(
-        activePool,
-        [],
-        getCooldownUntilMap(),
-        nowTriggerMs,
-        AUTO_RESELECT_MARKET_COUNT,
-        MIN_PAYOUT_THRESHOLD
+      const postSignalHold = Math.max(
+        resultResumeAtMsRef.current ?? 0,
+        settled.createdAtMs + POST_SIGNAL_PAUSE_MS,
+        nowTriggerMs + (isUnverified ? 1200 : 2500)
       );
-      if (top8.length > 0) {
-        selectedSymbolsRef.current = top8;
-        setSelectedSymbols(top8);
+      resultResumeAtMsRef.current = postSignalHold;
+      setResultResumeAtMs(postSignalHold);
+
+      // Keep pool aligned with >=84% open markets and exclude any <=77% markets
+      const activePool = marketTypeRef.current === 'OTC' ? otcMarketsRef.current : realMarketsRef.current;
+      const { next: refreshedPool } = syncAutoScanMarkets(
+        activePool,
+        selectedSymbolsRef.current,
+        MIN_PAYOUT_THRESHOLD,
+        AUTO_SCAN_START_MIN_PAYOUT
+      );
+      if (refreshedPool.length > 0) {
+        selectedSymbolsRef.current = refreshedPool;
+        setSelectedSymbols(refreshedPool);
       }
 
       lastBlockIdRef.current = 0;
 
       if (aiRunningRef.current) {
-        sessionStartRef.current = holdUntil;
-        setSessionStartMs(holdUntil);
+        const leftStr = formatCountdown(Math.max(0, postSignalHold - nowTriggerMs));
         setScanNote(
           isUnverified
             ? languageRef.current === 'bn'
-              ? `রেজাল্ট শনাক্ত হয়নি (${settled.marketName}) · pause ছেড়ে পরবর্তী সিগন্যাল খোঁজা হচ্ছে...`
-              : `Result unverifiable (${settled.marketName}) · Pause released, scanning for next signal...`
+              ? `রেজাল্ট শনাক্ত হয়নি (${settled.marketName}) · ৫মি বিরতি চলছে (${leftStr} পর অটো স্ক্যান)`
+              : `Result unverifiable (${settled.marketName}) · 5m pause active (auto-resumes in ${leftStr})`
             : languageRef.current === 'bn'
-            ? `রেজাল্ট এসেছে · প্রথম ${top8.length || selectedSymbolsRef.current.length}টি মার্কেট অটো সিলেক্ট, সময় ০ থেকে শুরু হচ্ছে...`
-            : `Result settled · Auto-selected top ${top8.length || selectedSymbolsRef.current.length} markets, timer reset to 00:00`
+            ? `রেজাল্ট এসেছে · ৫মি বিরতি (${leftStr} পর ${refreshedPool.length || selectedSymbolsRef.current.length}টি ৮৪%+ মার্কেটে অটো স্ক্যান)`
+            : `Result settled · 5m pause (auto-resuming ${refreshedPool.length || selectedSymbolsRef.current.length} ≥84% markets in ${leftStr})`
         );
       } else {
         sessionStartRef.current = null;
@@ -1653,9 +1699,32 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     let lastBatchError: string | null = null;
 
     const evaluateAndMaybePublish = async (targets: string[]) => {
-      if (aiRunTokenRef.current !== token || publishLockRef.current || targets.length === 0) return;
+      if (aiRunTokenRef.current !== token || publishLockRef.current) return;
       try {
         const now = Date.now();
+        if (typeof resultResumeAtMsRef.current === 'number' && now >= resultResumeAtMsRef.current) {
+          resultResumeAtMsRef.current = null;
+          setResultResumeAtMs(null);
+          sessionStartRef.current = now;
+          setSessionStartMs(now);
+          const activePoolNow =
+            marketTypeRef.current === 'OTC' ? otcMarketsRef.current : realMarketsRef.current;
+          if (activePoolNow.length > 0) {
+            const { next: autoPool } = syncAutoScanMarkets(
+              activePoolNow,
+              selectedSymbolsRef.current,
+              MIN_PAYOUT_THRESHOLD,
+              AUTO_SCAN_START_MIN_PAYOUT
+            );
+            selectedSymbolsRef.current = autoPool;
+            setSelectedSymbols(autoPool);
+            targets = autoPool;
+          }
+          warmupSettledSetRef.current.clear();
+        }
+
+        if (targets.length === 0) return;
+
         const activeStart = sessionStartRef.current ?? now;
         const win = computeWallClockTenMinWindow(now, activeStart);
 
@@ -1670,8 +1739,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         const nowSecForPending = Math.floor(now / 1000);
         if (activePendingCandidate && hasPendingResultTimedOut(activePendingCandidate, nowSecForPending)) {
           const released = resolveUnverifiablePendingSignal(activePendingCandidate, nowSecForPending);
-          resultResumeAtMsRef.current = null;
-          setResultResumeAtMs(null);
           void persistSignal(released);
         }
         const activePendingObj =
@@ -1679,14 +1746,11 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
             ? activePendingCandidate
             : null;
         const hasActivePendingSignal = Boolean(activePendingObj);
-        if (typeof resultResumeAtMsRef.current === 'number' && now >= resultResumeAtMsRef.current) {
-          resultResumeAtMsRef.current = null;
-          setResultResumeAtMs(null);
-        }
         const resultCooldownActive =
           !hasActivePendingSignal &&
           typeof resultResumeAtMsRef.current === 'number' &&
           now < resultResumeAtMsRef.current;
+        const warmupPending = warmupProgressRef.current;
         const hasSignalForTargetMinute = signalsRef.current.some(
           (s) => s.entryTimeSec === win.targetEntryTimeSec && s.createdAtMs >= activeStart
         );
@@ -1707,6 +1771,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           signalsInCurrentBlock,
           hasActivePendingSignal,
           resultCooldownActive,
+          warmupPending,
           hasSignalForTargetMinute,
           existingSignalKeys,
           sessionStartMs: activeStart,
@@ -1716,6 +1781,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         if (
           !hasActivePendingSignal &&
           !resultCooldownActive &&
+          !warmupPending &&
           decision.action === 'PUBLISH_AUTO_AI' &&
           decision.candidate
         ) {
@@ -1728,16 +1794,17 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               mtgEnabledRef.current,
               now
             );
+            const pauseUntilMs = now + POST_SIGNAL_PAUSE_MS;
             setRecentSettledSignal(null);
-            resultResumeAtMsRef.current = null;
-            setResultResumeAtMs(null);
+            resultResumeAtMsRef.current = pauseUntilMs;
+            setResultResumeAtMs(pauseUntilMs);
             lastAutoFocusedSignalIdRef.current = newSignal.id;
             focusedSymbolRef.current = newSignal.symbol;
             setFocusedSymbol(newSignal.symbol);
             setScanNote(
               languageRef.current === 'bn'
-                ? `${newSignal.marketName} সিগন্যাল চলমান · রেজাল্ট না আসা পর্যন্ত অ্যানালাইসিস বন্ধ`
-                : `Signal active (${newSignal.marketName}) · Paused until result`
+                ? `${newSignal.marketName} সিগন্যাল এসেছে · ৫ মিনিটের জন্য স্ক্যান বন্ধ (05:00 পর অটো শুরু)`
+                : `Signal issued (${newSignal.marketName}) · Scan paused for 5m (auto-resumes in 05:00)`
             );
             signalsRef.current = [newSignal, ...signalsRef.current.filter((item) => item.id !== newSignal.id)];
             await persistSignal(newSignal);
@@ -1745,16 +1812,28 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
             publishLockRef.current = false;
           }
         } else if (hasActivePendingSignal && activePendingObj) {
+          const leftMs =
+            typeof resultResumeAtMsRef.current === 'number'
+              ? Math.max(0, resultResumeAtMsRef.current - now)
+              : POST_SIGNAL_PAUSE_MS;
+          const leftStr = formatCountdown(leftMs);
           setScanNote(
             languageRef.current === 'bn'
-              ? `${activePendingObj.marketName} সিগন্যাল চলমান · রেজাল্ট না আসা পর্যন্ত অ্যানালাইসিস বন্ধ`
-              : `Signal active (${activePendingObj.marketName}) · Analysis paused until result settles...`
+              ? `${activePendingObj.marketName} সিগন্যাল চলমান · ৫মি বিরতি (${leftStr} পর অটো স্ক্যান)`
+              : `Signal active (${activePendingObj.marketName}) · 5m pause (${leftStr} left)`
           );
-        } else if (resultCooldownActive) {
+        } else if (resultCooldownActive && typeof resultResumeAtMsRef.current === 'number') {
+          const leftStr = formatCountdown(Math.max(0, resultResumeAtMsRef.current - now));
           setScanNote(
             languageRef.current === 'bn'
-              ? `রেজাল্ট এসেছে · প্রথম ${targets.length}টি মার্কেট সিলেক্ট, সময় ০ থেকে শুরু হচ্ছে...`
-              : `Result settled · Top ${targets.length} markets selected · Restarting from 00:00...`
+              ? `৫ মিনিট বিরতি চলছে · ${leftStr} পর স্বয়ংক্রিয়ভাবে স্ক্যান আবার শুরু হবে`
+              : `5m post-signal pause · Auto-resuming scan in ${leftStr}`
+          );
+        } else if (warmupPending && warmupPending.ready < warmupPending.total) {
+          setScanNote(
+            languageRef.current === 'bn'
+              ? `৮৪%+ মার্কেট ওয়ার্ম-আপ হচ্ছে (${warmupPending.ready}/${warmupPending.total}) · ক্যান্ডেল লোড হলেই অ্যানালাইসিস শুরু হবে`
+              : `Warming up ≥84% markets (${warmupPending.ready}/${warmupPending.total}) · Analysis starts once ready`
           );
         } else if (poolCandidates.length === 0) {
           setScanNote(
@@ -1778,53 +1857,183 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       void evaluateAndMaybePublish(selectedSymbolsRef.current);
     }, 600);
 
+    const warmupSingleMarket = async (sym: string): Promise<number> => {
+      const inferredType: PyQuotexMarketType = sym.endsWith('_otc') ? 'OTC' : 'REAL';
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 18_000);
+        const res = await fetch(
+          `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&limit=300&priority=high&backfill=1`,
+          { cache: 'no-store', signal: ctrl.signal }
+        ).finally(() => clearTimeout(timer));
+        if (!res.ok) return warmedCandleCountRef.current[sym] ?? 0;
+        const json = (await res.json().catch(() => null)) as {
+          candles?: PyQuotexNormalizedCandle[];
+          structure?: MarketStructureAnalysis;
+        } | null;
+        const bars = Array.isArray(json?.candles) ? json.candles : [];
+        if (bars.length > 0) {
+          const cacheKey = `${sym}:60`;
+          const existing = clientCandleCacheRef.current.get(cacheKey);
+          const merged =
+            existing && existing.candles.length > 0
+              ? mergePyQuotexCandles(existing.candles, bars, 60, {
+                  nowSec: Math.floor(Date.now() / 1000),
+                  limit: 420,
+                })
+              : bars;
+          clientCandleCacheRef.current.set(cacheKey, {
+            candles: merged,
+            structure: json?.structure ?? existing?.structure ?? null,
+            fetchedAtMs: Date.now(),
+          });
+          warmedCandleCountRef.current[sym] = Math.max(
+            warmedCandleCountRef.current[sym] ?? 0,
+            merged.length
+          );
+          return merged.length;
+        }
+      } catch {
+        // Retry in pass 2 if cold stream missed initial window
+      }
+      return warmedCandleCountRef.current[sym] ?? 0;
+    };
+
     const runLoop = async () => {
       while (aiRunTokenRef.current === token) {
         try {
           let targets = selectedSymbolsRef.current.slice();
           const activePool =
             marketTypeRef.current === 'OTC' ? otcMarketsRef.current : realMarketsRef.current;
-          if (activePool.length > 0 && targets.length > 0) {
-            const cooldownMap = getCooldownUntilMap();
-            const nowLoopMs = Date.now();
-            const hasCooledTarget = targets.some((sym) => {
-              const until = cooldownMap[sym];
-              return typeof until === 'number' && until > nowLoopMs;
-            });
-            if (hasCooledTarget) {
-              const replenished = selectReplenishmentMarkets(
-                activePool,
-                targets,
-                cooldownMap,
-                nowLoopMs,
-                Math.max(AUTO_RESELECT_MARKET_COUNT, targets.length),
-                MIN_PAYOUT_THRESHOLD
-              );
-              if (
-                replenished.length > 0 &&
-                (replenished.length !== targets.length ||
-                  replenished.some((s, i) => s !== targets[i]))
-              ) {
-                selectedSymbolsRef.current = replenished;
-                setSelectedSymbols(replenished);
-                targets = replenished;
-              }
+          if (activePool.length > 0) {
+            const { next: syncedTargets } = syncAutoScanMarkets(
+              activePool,
+              targets,
+              MIN_PAYOUT_THRESHOLD,
+              AUTO_SCAN_START_MIN_PAYOUT
+            );
+            const poolChanged =
+              syncedTargets.length !== targets.length ||
+              syncedTargets.some((s, i) => s !== targets[i]);
+            if (poolChanged) {
+              selectedSymbolsRef.current = syncedTargets;
+              setSelectedSymbols(syncedTargets);
+              targets = syncedTargets;
             }
           }
 
           if (targets.length === 0) {
-            setScanNote('Select at least 1 market (≥77% payout) in Signals to begin.');
+            warmupProgressRef.current = null;
+            setScanNote(
+              languageRef.current === 'bn'
+                ? '৮৪%+ পেআউটের কোনো ওপেন মার্কেট পাওয়া যাচ্ছে না — পেআউট বাড়লেই স্ক্যান শুরু হবে।'
+                : 'Waiting for open markets with ≥84% payout (≤77% excluded).'
+            );
             await sleep(1200);
             continue;
           }
 
-          // Strict pause while active signal, MTG step, or 2.5s post-result display is active
+          // Strict 5-minute pause while active signal, MTG step, or post-signal cooldown is active
           if (isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)) {
+            warmupProgressRef.current = null;
             await evaluateAndMaybePublish(targets);
             await sleep(800);
             continue;
           }
 
+          // Phase 1: Warm up ALL >=84% markets with deep 1m candle history BEFORE starting analysis
+          const seedCounts: Record<string, number | undefined> = { ...warmedCandleCountRef.current };
+          for (const sym of targets) {
+            const cached1m = clientCandleCacheRef.current.get(`${sym}:60`);
+            if (cached1m && cached1m.candles.length > (seedCounts[sym] ?? 0)) {
+              seedCounts[sym] = cached1m.candles.length;
+              warmedCandleCountRef.current[sym] = cached1m.candles.length;
+            }
+          }
+          const initialWarmup = partitionWarmupMarkets(
+            targets,
+            seedCounts,
+            warmupSettledSetRef.current,
+            MIN_WARMUP_CANDLES
+          );
+          if (!initialWarmup.allWarmed) {
+            let readyNow = initialWarmup.readyCount;
+            const totalNow = initialWarmup.totalCount;
+            warmupProgressRef.current = { ready: readyNow, total: totalNow };
+            setScanNote(
+              languageRef.current === 'bn'
+                ? `৮৪%+ মার্কেট ওয়ার্ম-আপ হচ্ছে (${readyNow}/${totalNow}) · ক্যান্ডেল লোড হলেই অ্যানালাইসিস শুরু হবে`
+                : `Warming up ≥84% markets (${readyNow}/${totalNow}) · Analysis starts once ready`
+            );
+
+            for (let pass = 1; pass <= 2; pass++) {
+              const curPartition = partitionWarmupMarkets(
+                targets,
+                warmedCandleCountRef.current,
+                warmupSettledSetRef.current,
+                MIN_WARMUP_CANDLES
+              );
+              if (curPartition.allWarmed || aiRunTokenRef.current !== token) break;
+              if (pass === 2) {
+                await sleep(3500);
+              }
+              let wCursor = 0;
+              const passList = curPartition.coldSymbols;
+              const warmWorkerCount = Math.min(MAX_PARALLEL_SCANS, Math.max(1, passList.length));
+              await Promise.allSettled(
+                Array.from({ length: warmWorkerCount }, async () => {
+                  while (
+                    aiRunTokenRef.current === token &&
+                    !isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)
+                  ) {
+                    const i = wCursor;
+                    wCursor += 1;
+                    if (i >= passList.length) break;
+                    const sym = passList[i];
+                    const loadedCount = await warmupSingleMarket(sym);
+                    if (pass === 2 && loadedCount < MIN_WARMUP_CANDLES) {
+                      warmupSettledSetRef.current.add(sym);
+                    }
+                    const nextPart = partitionWarmupMarkets(
+                      targets,
+                      warmedCandleCountRef.current,
+                      warmupSettledSetRef.current,
+                      MIN_WARMUP_CANDLES
+                    );
+                    readyNow = nextPart.readyCount;
+                    warmupProgressRef.current = nextPart.allWarmed
+                      ? null
+                      : { ready: nextPart.readyCount, total: nextPart.totalCount };
+                    if (!nextPart.allWarmed && aiRunTokenRef.current === token) {
+                      setScanNote(
+                        languageRef.current === 'bn'
+                          ? `৮৪%+ মার্কেট ওয়ার্ম-আপ হচ্ছে (${nextPart.readyCount}/${nextPart.totalCount}) · ক্যান্ডেল লোড হলেই অ্যানালাইসিস শুরু হবে`
+                          : `Warming up ≥84% markets (${nextPart.readyCount}/${nextPart.totalCount}) · Analysis starts once ready`
+                      );
+                    }
+                  }
+                })
+              );
+            }
+
+            warmupProgressRef.current = null;
+            if (aiRunTokenRef.current !== token) break;
+            if (isSignalCyclePaused(signalsRef.current, Date.now(), resultResumeAtMsRef.current)) {
+              await evaluateAndMaybePublish(targets);
+              await sleep(800);
+              continue;
+            }
+            const startAnalysisNow = Date.now();
+            sessionStartRef.current = startAnalysisNow;
+            setSessionStartMs(startAnalysisNow);
+            setScanNote(
+              languageRef.current === 'bn'
+                ? `${targets.length}টি মার্কেট ওয়ার্ম-আপ সম্পন্ন · এখন অ্যানালাইসিস শুরু হচ্ছে...`
+                : `All ${targets.length} ≥84% markets warmed up · Starting live analysis...`
+            );
+          }
+
+          // Phase 2: Full Multi-Market Analysis across all warmed >=84% targets
           const scanTargets = targets;
           const batchResults: Record<string, MarketScanCandidate> = {};
           let batchErr: string | null = null;
@@ -1874,37 +2083,6 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
           lastBatchReady = Object.keys(batchResults).length;
           lastBatchError = lastBatchReady === 0 ? batchErr : null;
-
-          // If all scanned pairs in the batch are trap/cooldown/low-candle blocked, auto-swap to fresh open pairs
-          if (activePool.length > targets.length) {
-            const cands = Object.values(batchResults);
-            const hasActionable = cands.some(
-              (c) =>
-                c.direction !== 'WAIT' &&
-                c.candleCount >= 25 &&
-                !c.blockedByTrap &&
-                !c.knowledgeAvoid &&
-                (c.blueprintHardVetoes?.length ?? 0) === 0
-            );
-            if (!hasActionable && cands.length > 0) {
-              const rotated = selectReplenishmentMarkets(
-                activePool,
-                [],
-                getCooldownUntilMap(),
-                Date.now(),
-                AUTO_RESELECT_MARKET_COUNT,
-                MIN_PAYOUT_THRESHOLD
-              );
-              if (
-                rotated.length > 0 &&
-                rotated.some((s) => !targets.includes(s))
-              ) {
-                selectedSymbolsRef.current = rotated;
-                setSelectedSymbols(rotated);
-                targets = rotated;
-              }
-            }
-          }
 
           await evaluateAndMaybePublish(targets);
 
@@ -1956,28 +2134,56 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
   const handleToggleAiAuto = () => {
     if (!aiRunning) {
-      if (selectedSymbols.length === 0) {
+      const activePool =
+        marketTypeRef.current === 'OTC' ? otcMarketsRef.current : realMarketsRef.current;
+      const highPayoutTargets = pickAllMarketsAbovePayout(activePool, AUTO_SCAN_START_MIN_PAYOUT);
+      const fallbackManual =
+        activePool.length > 0
+          ? filterMarketsByMinPayout(selectedSymbolsRef.current, activePool, MIN_PAYOUT_THRESHOLD).kept
+          : selectedSymbolsRef.current;
+      const nextTargets = highPayoutTargets.length > 0 ? highPayoutTargets : fallbackManual;
+
+      if (nextTargets.length === 0) {
         setScanNote(
           languageRef.current === 'bn'
-            ? 'শুরু করতে কমপক্ষে ১টি মার্কেট (≥77% পেআউট) সিলেক্ট করুন।'
-            : 'Select at least 1 market (≥77% payout) first.'
+            ? '৮৪%+ পেআউটের কোনো ওপেন মার্কেট নেই অথবা কমপক্ষে ১টি >৭৭% মার্কেট নির্বাচন করুন।'
+            : 'No open ≥84% payout markets available right now (or select ≥1 market >77%).'
         );
         return;
       }
+
+      selectedSymbolsRef.current = nextTargets;
+      setSelectedSymbols(nextTargets);
       const start = Date.now();
+      resultResumeAtMsRef.current = null;
+      setResultResumeAtMs(null);
+      warmupSettledSetRef.current.clear();
+      warmupProgressRef.current = null;
       sessionStartRef.current = start;
       lastBlockIdRef.current = 0;
       setSessionStartMs(start);
       setNowMs(start);
-      setScanNote(`Analyzing all ${selectedSymbols.length} selected markets together...`);
+      setScanNote(
+        languageRef.current === 'bn'
+          ? `${nextTargets.length}টি ৮৪%+ মার্কেট আগে ওয়ার্ম-আপ হচ্ছে, এরপর অ্যানালাইসিস শুরু হবে...`
+          : `Warming up all ${nextTargets.length} open ≥84% markets before analysis...`
+      );
       setAiRunning(true);
     } else {
       aiRunTokenRef.current += 1;
       sessionStartRef.current = null;
       lastBlockIdRef.current = -1;
+      resultResumeAtMsRef.current = null;
+      warmupSettledSetRef.current.clear();
+      warmupProgressRef.current = null;
+      setResultResumeAtMs(null);
       setSessionStartMs(null);
       setAiRunning(false);
-      setScanNote('Paused · Tap Start Ai auto Signal to reset from 00:00.');
+      setScanNote(
+        languageRef.current === 'bn'
+          ? 'বন্ধ আছে · পুনরায় শুরু করতে Start Ai auto Signal চাপুন।'
+          : 'Stopped · Tap Start Ai auto Signal to scan all ≥84% markets.'
+      );
     }
   };
 
@@ -2096,6 +2302,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     activePendingSignal,
     recentSettledSignal,
     isAnalysisPaused,
+    resultResumeAtMs,
     onDismissSpotlight: (id) => setDismissedSignalIds((prev) => ({ ...prev, [id]: true })),
     onDismissRecentResult: () => setRecentSettledSignal(null),
     syncState,

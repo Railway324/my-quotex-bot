@@ -19,6 +19,7 @@ import {
   formatUtc6,
 } from '../../engine/pyquotex';
 import {
+  formatCountdown,
   formatElapsedTimer,
   formatSymbolPrice,
 } from '../../engine/otcAnalysisScheduler';
@@ -70,6 +71,7 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
     activePendingSignal,
     recentSettledSignal,
     isAnalysisPaused,
+    resultResumeAtMs,
     onDismissSpotlight,
     onDismissRecentResult,
     onRefreshSnapshots,
@@ -432,6 +434,131 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
             </div>
           </div>
 
+          <div className="mt-3.5 pt-3 border-t border-slate-800/70 space-y-3">
+            {/* Compact Market Metrics Matrix (Zero Pill Clutter) */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-x-4 gap-y-2 text-[11px] font-mono tabular-nums">
+              <div>
+                <div className="text-[10px] text-slate-400">Market Trend</div>
+                <div className="font-semibold text-slate-100 truncate">
+                  {activeSpotlightSignal.trendContext ?? activeSpotlightSignal.trendLabel}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-400">Structure</div>
+                <div className="font-semibold text-slate-100 truncate">
+                  {activeSpotlightSignal.trendContext === 'RANGING'
+                    ? 'Range / Consolidation'
+                    : activeSpotlightSignal.direction === 'CALL'
+                    ? 'HH + HL'
+                    : 'LH + LL'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-400">Market Quality</div>
+                <div
+                  className={`font-semibold truncate ${
+                    (activeSpotlightSignal.marketQuality ?? 'CLEAN') === 'NOISY'
+                      ? 'text-[#EA3943]'
+                      : (activeSpotlightSignal.marketQuality ?? 'CLEAN') === 'ACCEPTABLE'
+                      ? 'text-amber-300'
+                      : 'text-[#16C784]'
+                  }`}
+                >
+                  {activeSpotlightSignal.marketQuality ?? 'CLEAN'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-400">Volatility</div>
+                <div className="font-semibold text-slate-100 truncate">
+                  {activeSpotlightSignal.volatilityRegime ?? 'NORMAL'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-400">Momentum</div>
+                <div className="font-semibold text-slate-100 truncate">
+                  {activeSpotlightSignal.momentumLabel ??
+                    (activeSpotlightSignal.direction === 'CALL' ? 'BULLISH' : 'BEARISH')}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-400">Strategy · Payout</div>
+                <div className="font-semibold text-slate-100 truncate">
+                  {(activeSpotlightSignal.setupType ?? 'AUTO AI').replace(/_/g, ' ')} · {activeSpotlightSignal.payout}%
+                </div>
+              </div>
+            </div>
+
+            {/* Multi-Timeframe Analysis Snapshot */}
+            {(() => {
+              const liveScanMtf = scanResults[activeSpotlightSignal.symbol]?.mtfStatus;
+              const fallbackMap = activeSpotlightSignal.mtfTrends;
+              const items: Array<{ label: string; trend: 'BULLISH' | 'BEARISH' | 'RANGING' }> =
+                liveScanMtf && liveScanMtf.length > 0
+                  ? liveScanMtf
+                      .filter((tf) => tf.sufficientForTrend)
+                      .map((tf) => ({ label: tf.label.toUpperCase(), trend: tf.trend }))
+                  : fallbackMap
+                  ? (['1m', '5m', '15m', '30m', '1h', '4h'] as const)
+                      .filter((k) => Boolean(fallbackMap[k]))
+                      .map((k) => ({ label: k.toUpperCase(), trend: fallbackMap[k]! }))
+                  : [];
+              if (items.length === 0) return null;
+              return (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums border-t border-slate-800/60 pt-2.5">
+                  <span className="text-[10px] font-sans font-bold tracking-wider uppercase text-slate-400">
+                    Multi-Timeframe
+                  </span>
+                  {items.map((item) => (
+                    <span key={item.label} className="inline-flex items-center gap-1">
+                      <span className="text-slate-400">{item.label}:</span>
+                      <span
+                        className={
+                          item.trend === 'BULLISH'
+                            ? 'font-bold text-[#16C784]'
+                            : item.trend === 'BEARISH'
+                            ? 'font-bold text-[#EA3943]'
+                            : 'text-slate-300'
+                        }
+                      >
+                        {item.trend === 'BULLISH' ? 'Bullish' : item.trend === 'BEARISH' ? 'Bearish' : 'Ranging'}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              );
+            })()}
+
+            {/* Confirmations + Bengali AI Analysis */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 border-t border-slate-800/60 pt-2.5 text-[11px]">
+              {activeSpotlightSignal.confirmations.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[10px] font-bold tracking-wider uppercase text-slate-400">
+                    Confirmations
+                  </div>
+                  <ul className="space-y-0.5 text-slate-200">
+                    {activeSpotlightSignal.confirmations.slice(0, 6).map((c, idx) => (
+                      <li key={idx} className="flex items-start gap-1.5 leading-snug">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#16C784] shrink-0 mt-0.5" />
+                        <span>{c}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {activeSpotlightSignal.analysisSummaryBn && (
+                <div className="space-y-1">
+                  <div className="text-[10px] font-bold tracking-wider uppercase text-slate-400">
+                    AI Analysis
+                  </div>
+                  <p className="text-slate-100 leading-relaxed text-[12px]">
+                    {activeSpotlightSignal.analysisSummaryBn}
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+
           <div
             data-testid="active-signal-paused-note"
             className="mt-3 pt-2.5 border-t border-slate-800/70 flex items-center gap-2 text-[11px] font-medium text-amber-300"
@@ -543,8 +670,8 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-bold text-rose-300">{copy.whyLostLabel}:</span>
-                <span className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                  {copy.cooldown15mLabel}
+                <span className="font-mono text-[10px] font-semibold text-cyan-300">
+                  AI Labs · Post-Trade Diagnostic
                 </span>
               </div>
               <div className="text-slate-200 leading-snug">{recentSettledSignal.lossBreakdown.whyLost}</div>
@@ -559,6 +686,19 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
             </div>
           )}
         </section>
+      ) : aiRunning && isAnalysisPaused && resultResumeAtMs && resultResumeAtMs > nowMs ? (
+        <div
+          data-testid="post-signal-pause-banner"
+          className="rounded-xl border border-amber-500/40 bg-amber-950/25 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-amber-200"
+        >
+          <span className="inline-flex items-center gap-2 font-semibold truncate">
+            <PauseCircle className="w-4 h-4 text-[#F5B82E] shrink-0" />
+            <span className="truncate">{copy.analysisPausedHint}</span>
+          </span>
+          <span className="font-mono text-xs font-extrabold text-[#F5B82E] tabular-nums shrink-0">
+            {formatCountdown(resultResumeAtMs - nowMs)}
+          </span>
+        </div>
       ) : null}
 
       {/* Auto AI Signal Engine + 1-Step MTG Controls */}
@@ -620,7 +760,11 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
             <span className="text-[#F5B82E] font-bold tabular-nums whitespace-nowrap shrink-0">
               {aiRunning
                 ? isAnalysisPaused
-                  ? `${copy.analysisPausedBadge} · 00:00`
+                  ? `${copy.analysisPausedBadge} · ${
+                      resultResumeAtMs && resultResumeAtMs > nowMs
+                        ? formatCountdown(resultResumeAtMs - nowMs)
+                        : '00:00'
+                    }`
                   : `Auto AI · ${formatElapsedTimer(clockWindow?.elapsedMs ?? 0)} · ${blockSignalCount} sent`
                 : 'Auto AI · 00:00'}
             </span>

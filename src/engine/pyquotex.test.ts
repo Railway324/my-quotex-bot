@@ -305,3 +305,117 @@ test('blueprint MTF_CONTEXT reaches CONFIRMED and reflects all five higher timef
   assert.equal(mtfGroup.note, '5m:UP 15m:UP 30m:UP 1h:UP 4h:UP');
 });
 
+test('all 6 timeframes (1m, 5m, 15m, 30m, 1h, 4h) contribute to strategy scoring, evaluator trends, and Auto-AI candidate ranking', async () => {
+  const { evaluateOtcSignalContract } = await import('./otcSignalEvaluator.ts');
+  const { rankOtcCandidates, createOtcSignalRecord } = await import('./otcAnalysisScheduler.ts');
+
+  const mkUptrend = (count: number, period: number, slope = 0.00025) =>
+    Array.from({ length: count }, (_, i) => {
+      const base = 1.1 + i * slope;
+      return {
+        time: ALIGNED_BASE - (count - i) * period,
+        open: Number(base.toFixed(5)),
+        high: Number((base + slope * 0.8).toFixed(5)),
+        low: Number((base - slope * 0.3).toFixed(5)),
+        close: Number((base + slope * 0.6).toFixed(5)),
+        complete: true,
+      };
+    });
+
+  const m1 = mkUptrend(60, 60, 0.00018);
+  const m5 = mkUptrend(40, 300, 0.0004);
+  const m15 = mkUptrend(40, 900, 0.0006);
+  const m30 = mkUptrend(30, 1800, 0.0008);
+  const h1 = mkUptrend(30, 3600, 0.0010);
+  const h4 = mkUptrend(30, 14400, 0.0015);
+
+  const card = analyzeOtcMarket({
+    symbolInfo: toPyQuotexSymbolInfo('EURUSD_otc', 'OTC', m1, 86),
+    candlesByTf: buildMultiTimeframeFromValidated(m1, { m5, m15, m30, h1, h4 }),
+    delayedMinutes: 0,
+    minConfidenceScore: 64,
+    minPayoutPct: 75,
+    nowMs: ALIGNED_BASE * 1000,
+    streamConnected: true,
+  });
+  assert.equal(card.trends.m1, 'BULLISH');
+  assert.equal(card.trends.m5, 'BULLISH');
+  assert.equal(card.trends.m15, 'BULLISH');
+  assert.equal(card.trends.m30, 'BULLISH');
+  assert.equal(card.trends.h1, 'BULLISH');
+  assert.equal(card.trends.h4, 'BULLISH');
+
+  const evalRes = evaluateOtcSignalContract({
+    asset: 'EURUSD_otc',
+    marketType: 'OTC',
+    marketActive: true,
+    candles: m1,
+    higherTimeframeCandles: { m5, m15, m30, h1, h4 },
+    periodSec: 60,
+    serverNowMs: ALIGNED_BASE * 1000,
+    payoutPct: 86,
+  });
+  assert.equal(evalRes.trend_m1, 'BULLISH');
+  assert.equal(evalRes.trend_m5, 'BULLISH');
+  assert.equal(evalRes.trend_m15, 'BULLISH');
+  assert.equal(evalRes.trend_m30, 'BULLISH');
+  assert.equal(evalRes.trend_h1, 'BULLISH');
+  assert.equal(evalRes.trend_h4, 'BULLISH');
+
+  const common = {
+    marketType: 'OTC' as const,
+    direction: 'CALL' as const,
+    rawConfidence: 76,
+    payout: 86,
+    validForSignal: true,
+    structureTrend: 'BULLISH' as const,
+    trendLabel: 'BULLISH',
+    structureBreak: null,
+    confirmations: ['EMA alignment'],
+    contradictions: [],
+    rejectionReason: null,
+    price: 1.12,
+    candleCount: 300,
+    lastCandleTimeSec: ALIGNED_BASE,
+  };
+
+  const ranked = rankOtcCandidates([
+    {
+      ...common,
+      symbol: 'OPPOSED_otc',
+      marketName: 'OPPOSED (OTC)',
+      mtfStatus: [
+        { key: 'm1', period: 60, label: '1m', candleCount: 300, targetCandles: 300, source: 'PYQUOTEX_LIVE', trend: 'BULLISH', sufficientForTrend: true, updatedAtMs: 1 },
+        { key: 'm5', period: 300, label: '5m', candleCount: 120, targetCandles: 120, source: 'PYQUOTEX_LIVE', trend: 'BEARISH', sufficientForTrend: true, updatedAtMs: 1 },
+        { key: 'm15', period: 900, label: '15m', candleCount: 120, targetCandles: 120, source: 'PYQUOTEX_LIVE', trend: 'BEARISH', sufficientForTrend: true, updatedAtMs: 1 },
+        { key: 'm30', period: 1800, label: '30m', candleCount: 100, targetCandles: 100, source: 'PYQUOTEX_LIVE', trend: 'BEARISH', sufficientForTrend: true, updatedAtMs: 1 },
+        { key: 'h1', period: 3600, label: '1h', candleCount: 100, targetCandles: 100, source: 'PYQUOTEX_LIVE', trend: 'BEARISH', sufficientForTrend: true, updatedAtMs: 1 },
+        { key: 'h4', period: 14400, label: '4h', candleCount: 80, targetCandles: 80, source: 'PYQUOTEX_LIVE', trend: 'RANGING', sufficientForTrend: true, updatedAtMs: 1 },
+      ],
+    },
+    {
+      ...common,
+      symbol: 'ALIGNED_otc',
+      marketName: 'ALIGNED (OTC)',
+      mtfStatus: [
+        { key: 'm1', period: 60, label: '1m', candleCount: 300, targetCandles: 300, source: 'PYQUOTEX_LIVE', trend: 'BULLISH', sufficientForTrend: true, updatedAtMs: 1 },
+        { key: 'm5', period: 300, label: '5m', candleCount: 120, targetCandles: 120, source: 'PYQUOTEX_LIVE', trend: 'BULLISH', sufficientForTrend: true, updatedAtMs: 1 },
+        { key: 'm15', period: 900, label: '15m', candleCount: 120, targetCandles: 120, source: 'PYQUOTEX_LIVE', trend: 'BULLISH', sufficientForTrend: true, updatedAtMs: 1 },
+        { key: 'm30', period: 1800, label: '30m', candleCount: 100, targetCandles: 100, source: 'PYQUOTEX_LIVE', trend: 'BULLISH', sufficientForTrend: true, updatedAtMs: 1 },
+        { key: 'h1', period: 3600, label: '1h', candleCount: 100, targetCandles: 100, source: 'PYQUOTEX_LIVE', trend: 'BULLISH', sufficientForTrend: true, updatedAtMs: 1 },
+        { key: 'h4', period: 14400, label: '4h', candleCount: 80, targetCandles: 80, source: 'PYQUOTEX_LIVE', trend: 'BULLISH', sufficientForTrend: true, updatedAtMs: 1 },
+      ],
+    },
+  ]);
+
+  assert.equal(ranked[0].symbol, 'ALIGNED_otc');
+  assert.ok(ranked[0].accuracyScore > ranked[1].accuracyScore);
+  const sig = createOtcSignalRecord(ranked[0], 'AUTO_AI', ALIGNED_BASE + 60, false, ALIGNED_BASE * 1000);
+  assert.ok(sig.confirmations.some((c) => c.startsWith('MTF 6/6')));
+  assert.equal(sig.marketQuality, 'CLEAN');
+  assert.equal(sig.momentumLabel, 'BULLISH');
+  assert.equal(sig.mtfTrends?.['1m'], 'BULLISH');
+  assert.equal(sig.mtfTrends?.['4h'], 'BULLISH');
+  assert.ok(sig.analysisSummaryBn && sig.analysisSummaryBn.includes('6টি টাইমফ্রেমে'));
+});
+

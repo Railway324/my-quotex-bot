@@ -898,7 +898,9 @@ export class SelfLearningStore {
   }
 
   private recordObservationIntoKnowledge(snap: AiSignalSnapshot, anl: SelfLearningDatabaseState['ai_trade_analysis'][number]): void {
-    const kKey = `kb_obs_${snap.marketType.toLowerCase()}_${anl.primaryReasonCode.toLowerCase()}`;
+    const regimeKey = snap.marketTrend && snap.marketTrend !== 'UNCERTAIN' ? snap.marketTrend : 'ALL';
+    const zoneKey = snap.marketStructure && snap.marketStructure !== 'UNCERTAIN' ? snap.marketStructure : '';
+    const kKey = `kb_obs_${snap.marketType.toLowerCase()}_${anl.primaryReasonCode.toLowerCase()}_${regimeKey.toLowerCase()}${zoneKey ? `_${zoneKey.toLowerCase()}` : ''}`;
     const existing = this.state.ai_knowledge_base.find((k) => k.knowledgeId === kKey);
     if (existing) {
       if (!existing.sourceSignalIds.includes(snap.signalId)) {
@@ -928,6 +930,10 @@ export class SelfLearningStore {
       }
       return;
     }
+    const applicableConditions = [
+      ...(zoneKey ? [`zone:${zoneKey}`] : []),
+      `reason:${anl.primaryReasonCode}`,
+    ];
     const created: AiKnowledgeRecord = {
       knowledgeId: kKey,
       title: `${snap.marketType} Loss Trap: ${anl.primaryReasonCode.replace(/_/g, ' ')}`,
@@ -937,8 +943,8 @@ export class SelfLearningStore {
       marketType: snap.marketType,
       timeframeSec: snap.timeframeSec,
       expirySec: snap.expirySec,
-      marketRegime: 'ALL',
-      applicableConditions: [`reason:${anl.primaryReasonCode}`],
+      marketRegime: regimeKey,
+      applicableConditions,
       requiredConfirmations: ['Verify candle close & trend confirmation'],
       directionBias: 'AVOID_ALL',
       supportingSampleCount: 1,

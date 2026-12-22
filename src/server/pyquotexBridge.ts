@@ -42,18 +42,19 @@ import { getSharedAiKnowledgeSnapshot } from './aiKnowledgeRoutes.ts';
 
 const REQUEST_TIMEOUT_MS = 12_000;
 const HISTORY_TIMEOUT_MS = 28_000;
-const BG_HISTORY_TIMEOUT_MS = 12_000;
+const BG_HISTORY_TIMEOUT_MS = 25_000;
 const MERGED_CACHE_TTL_MS = 15_000;
 const PREVIEW_CACHE_TTL_MS = 20_000;
 const HIGH_PRIORITY_CACHE_TTL_MS = 5_000;
 const STALE_FALLBACK_MAX_MS = 240_000;
 const BACKFILL_COOLDOWN_MS = 18_000;
-const BACKFILL_STEP_DELAY_MS = 1_500;
-const SHORT_HISTORY_BACKOFF_MS = 30_000;
+const BACKFILL_STEP_DELAY_MS = 1_200;
+const SHORT_HISTORY_BACKOFF_MS = 25_000;
+const COLD_HISTORY_BACKOFF_MS = 6_500;
 const TARGET_CHART_CANDLES = 300;
 const MAX_CACHED_CANDLES = 420;
 const MAX_UPSTREAM_CANDLE_CONCURRENCY = 1;
-const MAX_QUEUE_WAIT_MS = 20_000;
+const MAX_QUEUE_WAIT_MS = 22_000;
 const CANDLE_CACHE_FILE = path.resolve(process.cwd(), 'data', 'pyquotex-candle-cache.json');
 
 interface BridgeConfig {
@@ -291,10 +292,10 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         if (backfillQueue.length > 0) pumpBackfillQueue(600);
         return;
       }
-      // Keep the :45..:08 window (pre-entry signal scan + candle close settlement) clear of slow background backfills
+      // Keep the :52..:03 window (pre-entry signal fire + candle close settlement) clear of background backfills
       const secOfMin = new Date().getSeconds();
-      if (secOfMin >= 45 || secOfMin <= 8) {
-        if (backfillQueue.length > 0) pumpBackfillQueue(2_000);
+      if (secOfMin >= 52 || secOfMin <= 3) {
+        if (backfillQueue.length > 0) pumpBackfillQueue(1_500);
         return;
       }
       const nowMs = Date.now();
@@ -323,6 +324,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           if (
             !item.refreshOnly &&
             cached &&
+            cached.candles.length >= 35 &&
             nowMs - cached.lastBackfillAttemptMs < BACKFILL_COOLDOWN_MS &&
             historyInitialTried.has(item.cacheKey)
           ) {
@@ -374,9 +376,14 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     marketType: PyQuotexMarketType,
     basePeriod: number
   ): void {
+    // Only warm higher timeframes (5m/15m) once 1m history is healthy and the queue isn't busy,
+    // so 25+ market Auto-Scans never starve 1m candle history with 100+ background HTF jobs.
+    const m1Cache = historyCache.get(`${symbol}:${marketType}:60`);
+    if (!m1Cache || m1Cache.candles.length < 120) return;
+    if (backfillQueue.length >= 12) return;
     const nowMs = Date.now();
     for (const spec of HTF_TIMEFRAME_SPECS) {
-      if (spec.period === basePeriod) continue;
+      if (spec.period === basePeriod || spec.period > 900) continue;
       const cacheKey = `${symbol}:${marketType}:${spec.period}`;
       const cached = historyCache.get(cacheKey);
       if (!cached || cached.candles.length < spec.targetCandles) {
@@ -422,9 +429,9 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         period: String(period),
         limit: String(useTipRefresh ? 25 : Math.min(targetForPeriod + 20, MAX_CACHED_CANDLES)),
       });
-      // First pass fetches full deep history (without `before`) so both old & new Python services return max bars.
-      // Subsequent passes step strictly earlier than our earliest cached candle until reaching period target bars.
-      if (!useTipRefresh && !isInitialHistoryPass && earliestSec !== null && beforeCount < targetForPeriod) {
+      // Only use `before` cursor once we already have a warm chunk (>= 35 bars);
+      // cold streams (< 35 bars) must re-request without `before` so upstream invokes full get_historical_candles.
+      if (!useTipRefresh && !isInitialHistoryPass && earliestSec !== null && beforeCount >= 35 && beforeCount < targetForPeriod) {
         histQs.set('before', String(Math.max(1, Math.floor(earliestSec) - 1)));
       }
 
@@ -435,7 +442,10 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         BG_HISTORY_TIMEOUT_MS
       );
       if (!upstream.ok) {
-        shortHistoryRetryAfter.set(cacheKey, Date.now() + SHORT_HISTORY_BACKOFF_MS);
+        shortHistoryRetryAfter.set(
+          cacheKey,
+          Date.now() + (beforeCount < 35 ? COLD_HISTORY_BACKOFF_MS : SHORT_HISTORY_BACKOFF_MS)
+        );
         return;
       }
 
@@ -447,7 +457,10 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       const nowSec = Math.floor(recvMs / 1000);
       const normalized = normalizePyQuotexCandles(rawList, period, { receivedAtMs: recvMs, nowSec });
       if (normalized.length === 0) {
-        shortHistoryRetryAfter.set(cacheKey, Date.now() + SHORT_HISTORY_BACKOFF_MS);
+        shortHistoryRetryAfter.set(
+          cacheKey,
+          Date.now() + (beforeCount < 35 ? COLD_HISTORY_BACKOFF_MS : SHORT_HISTORY_BACKOFF_MS)
+        );
         return;
       }
 
@@ -474,10 +487,17 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         shortHistoryRetryAfter.delete(cacheKey);
         backfillQueue.push({ symbol, marketType, period, cacheKey, refreshOnly: false });
       } else {
-        shortHistoryRetryAfter.set(cacheKey, Date.now() + SHORT_HISTORY_BACKOFF_MS);
+        const spec = getMtfSpecByPeriod(period);
+        const backoffMs =
+          merged.length < 35
+            ? COLD_HISTORY_BACKOFF_MS
+            : period >= 3600 && merged.length >= 25 && spec
+            ? spec.ttlMs
+            : SHORT_HISTORY_BACKOFF_MS;
+        shortHistoryRetryAfter.set(cacheKey, Date.now() + backoffMs);
       }
     } catch {
-      shortHistoryRetryAfter.set(cacheKey, Date.now() + SHORT_HISTORY_BACKOFF_MS);
+      shortHistoryRetryAfter.set(cacheKey, Date.now() + COLD_HISTORY_BACKOFF_MS);
     } finally {
       backfillInFlightKeys.delete(cacheKey);
       releaseCandleSlot();
@@ -509,7 +529,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const preferTipOverHistory = Boolean(options?.preferTipOverHistory);
     const allowBackfill = options?.allowBackfill !== false;
     const cacheTtl = options?.maxAgeMs ?? (highPriority ? HIGH_PRIORITY_CACHE_TTL_MS : MERGED_CACHE_TTL_MS);
-    const effectiveCacheTtl = !fast && cached && cached.candles.length < 30 && requestedLimit >= 60 ? Math.min(cacheTtl, 5_000) : cacheTtl;
+    const effectiveCacheTtl = !fast && cached && cached.candles.length < 35 && requestedLimit >= 60 ? Math.min(cacheTtl, 2_500) : cacheTtl;
 
     // 1. Serve cached candles immediately (fast first paint!) and enqueue deep backfill up to 300 if short
     if (
@@ -1060,11 +1080,66 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       return;
     }
 
+    // For higher timeframes (5m/15m/30m/1h/4h), if upstream returned fewer than 20 bars,
+    // supplement cleanly from validated 1m OHLC aggregation (never fabricating bars).
+    let responsePayload = upstream.data;
+    const upstreamCandles = Array.isArray(responsePayload.candles)
+      ? (responsePayload.candles as ReturnType<typeof normalizePyQuotexCandles>)
+      : [];
+    if (period > 60 && upstreamCandles.length < 20) {
+      let m1Entry = historyCache.get(`${check.symbol}:${check.marketType}:60`);
+      if ((!m1Entry || m1Entry.candles.length < 120) && !forceFresh) {
+        await fetchMergedCandles(check.symbol, check.marketType, 60, TARGET_CHART_CANDLES, {
+          allowBackfill: true,
+          highPriority,
+          fast: false,
+        });
+        m1Entry = historyCache.get(`${check.symbol}:${check.marketType}:60`);
+      }
+      if (m1Entry && m1Entry.candles.length >= 10) {
+        const recvMs =
+          typeof responsePayload.receivedAtTimestamp === 'number'
+            ? responsePayload.receivedAtTimestamp
+            : m1Entry.updatedAtMs;
+        const nowSec = Math.floor(recvMs / 1000);
+        const aggregated = aggregateCandlesToTimeframe(m1Entry.candles, period, nowSec).map((bar) => ({
+          time: bar.time,
+          candleStartTimestamp: bar.time,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+          volume: null,
+          period,
+          complete: bar.complete,
+          latestPrice: bar.close,
+          sourceTimestamp: bar.time,
+          receivedAtTimestamp: recvMs,
+          openSource: 'BROKER' as const,
+        }));
+        const combinedHtf = mergePyQuotexCandles(aggregated, upstreamCandles, period, {
+          nowSec,
+          limit: MAX_CACHED_CANDLES,
+        });
+        if (combinedHtf.length > upstreamCandles.length) {
+          responsePayload = buildMergedPayload(
+            check.symbol,
+            check.marketType,
+            period,
+            combinedHtf.slice(-Math.max(limit, 1)),
+            { ...responsePayload, ok: true },
+            recvMs,
+            upstreamCandles.length
+          ).data;
+        }
+      }
+    }
+
     if (period === 60 && allowBackfill && !fast) {
       enqueueHtfWarmup(check.symbol, check.marketType, 60);
     }
 
-    res.json(upstream.data);
+    res.json(responsePayload);
   });
 
   function resolveMultiTimeframeCandles(
@@ -1191,6 +1266,13 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       '4h': mtfStatus.find((s) => s.key === 'h4')?.trend ?? 'RANGING',
     };
 
+    const blueprintTrends: Partial<Record<'1m' | '5m' | '15m' | '30m' | '1h' | '4h', TrendState>> = {};
+    for (const s of mtfStatus) {
+      if (s.sufficientForTrend) {
+        blueprintTrends[s.label] = s.trend;
+      }
+    }
+
     const mtfSummary = {
       totalTimeframes: MTF_TIMEFRAME_SPECS.length,
       liveCount: mtfStatus.filter((s) => s.source === 'PYQUOTEX_LIVE').length,
@@ -1209,6 +1291,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         h4: resolvedMap.h4,
       },
       trends,
+      blueprintTrends,
       mtfStatus,
       mtfSummary,
     };
@@ -1330,7 +1413,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       maxAgeMs: PREVIEW_CACHE_TTL_MS,
       preferTipOverHistory: true,
       allowBackfill: true,
-      historyTimeoutMs: 11_000,
+      historyTimeoutMs: 16_000,
     });
     if (!upstream.ok) {
       res.json({
@@ -1510,14 +1593,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       payoutPct: Number.isFinite(payoutQuery) && payoutQuery > 0 ? payoutQuery : 80,
       proposedDirection: proposedForBlueprint,
       structure,
-      trends: {
-        '1m': card.trends.m1,
-        '5m': card.trends.m5,
-        '15m': card.trends.m15,
-        '30m': card.trends.m30,
-        '1h': card.trends.h1,
-        '4h': card.trends.h4,
-      },
+      trends: mtf.blueprintTrends,
       rsiValue: card.indicators.rsi9,
     });
 
@@ -1584,7 +1660,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       maxAgeMs: PREVIEW_CACHE_TTL_MS,
       preferTipOverHistory: true,
       allowBackfill: true,
-      historyTimeoutMs: 11_000,
+      historyTimeoutMs: 16_000,
     });
 
     if (!upstream.ok) {

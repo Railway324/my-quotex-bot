@@ -781,4 +781,59 @@ test('marketEdges isolate OTC vs REAL, shadow metrics resolve accurately, and ex
   }
 });
 
+test('newly observed losses stay regime/zone-scoped and never leak across unrelated regimes in ASSISTED mode', () => {
+  const tmpFile = path.join(os.tmpdir(), `sl-scoped-${Date.now()}.json`);
+  const store = new SelfLearningStore({ filePath: tmpFile });
+  try {
+    store.updateSettings({ operatingMode: 'ASSISTED', enableAiKnowledgeUsage: true, enableMistakePrevention: true, minIndependentSamplesForCandidate: 2 }, 'user');
+    for (let i = 0; i < 3; i++) {
+      const id = `obs_bear_${i}`;
+      store.recordSnapshot({
+        signalId: id,
+        userId: 'u1',
+        symbol: 'AUDCAD_otc',
+        marketName: 'AUD/CAD (OTC)',
+        marketType: 'OTC',
+        timeframeSec: 60,
+        expirySec: 60,
+        entryTimeSec: 1797870000 + i * 240,
+        entryPrice: 0.91,
+        payoutPct: 84,
+        direction: 'CALL',
+        originalConfidence: 72,
+        strategyName: 'REVERSAL',
+        snrZone: 'AT_RESISTANCE',
+        hintTrend: 'BEARISH',
+      });
+      store.verifyAndAnalyzeResult({
+        signalId: id,
+        verifiedSettlementPrice: 0.908,
+        settlementTimestampSec: 1797870060 + i * 240,
+        dataSource: 'test',
+        explicitOutcome: 'LOSS',
+      });
+    }
+    const kb = store.getState().ai_knowledge_base;
+    assert.ok(kb.length >= 1);
+    assert.ok(kb[0].marketRegime !== 'ALL');
+
+    const profile = store.getAssistProfile();
+    // Unrelated BULLISH regime must NOT trigger BEARISH candidate trap watch
+    const unrelatedEval = evaluateAssistCandidate(profile, {
+      symbol: 'EURUSD_otc',
+      marketType: 'OTC',
+      direction: 'CALL',
+      setupType: 'TREND_CONTINUATION',
+      snrZone: 'AT_SUPPORT',
+      trendContext: 'BULLISH',
+    });
+    assert.equal(unrelatedEval.avoid, false);
+    assert.ok(!unrelatedEval.warnings.some((w) => w.includes('Self-Learning trap watch')));
+  } finally {
+    store.stopBackgroundWorker();
+    if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    if (fs.existsSync(`${tmpFile}.bak.json`)) fs.unlinkSync(`${tmpFile}.bak.json`);
+  }
+});
+
 

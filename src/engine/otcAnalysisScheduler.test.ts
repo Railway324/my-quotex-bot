@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AUTO_SCAN_START_MIN_PAYOUT,
+  MIN_PAYOUT_THRESHOLD,
+  MIN_WARMUP_CANDLES,
+  POST_SIGNAL_PAUSE_MS,
   TEN_MIN_WINDOW_MS,
   UNVERIFIABLE_SETTLE_GRACE_SEC,
   createOtcSignalRecord,
@@ -8,12 +12,15 @@ import {
   filterMarketsByMinPayout,
   hasPendingResultTimedOut,
   isSignalCyclePaused,
+  partitionWarmupMarkets,
+  pickAllMarketsAbovePayout,
   rankOtcCandidates,
   resolveUnverifiablePendingSignal,
   sanitizeCandlesForChart,
   selectReplenishmentMarkets,
   settleOtcSignal,
   summarizeAccountPerformance,
+  syncAutoScanMarkets,
   type MarketScanCandidate,
 } from './otcAnalysisScheduler.ts';
 import { createInitialAiKnowledgeState, learnFromSettledSignal } from './aiKnowledgeEngine.ts';
@@ -293,4 +300,107 @@ test('unverifiable PENDING signal auto-releases pause after grace window without
   assert.equal(k1.totalVerified, 0);
   assert.equal(k1.draws, 0);
 });
+
+test('pickAllMarketsAbovePayout & syncAutoScanMarkets scan all >=84% open markets and drop <=77% payout markets', () => {
+  assert.equal(AUTO_SCAN_START_MIN_PAYOUT, 84);
+  assert.equal(MIN_PAYOUT_THRESHOLD, 78);
+  assert.equal(POST_SIGNAL_PAUSE_MS, 5 * 60 * 1000);
+
+  const mk = (symbol: string, payout1m: number, isOpen = true): PyQuotexMarketItem => ({
+    symbol,
+    name: symbol,
+    marketType: 'OTC',
+    isOpen,
+    payout1m,
+    payout5m: payout1m,
+    source: 'pyquotex',
+  });
+
+  // 10 open >= 84% markets + 78% borderline + 77% excluded + 75% excluded + closed 95%
+  const pool = [
+    ...Array.from({ length: 10 }, (_, idx) => mk(`HIGH${idx + 1}_otc`, 84 + (idx % 9), true)),
+    mk('BORDER78_otc', 78, true),
+    mk('DROP77_otc', 77, true),
+    mk('DROP75_otc', 75, true),
+    mk('CLOSED95_otc', 95, false),
+  ];
+
+  // No Top-8 cap: selects ALL 10 open >= 84% markets
+  const picked = pickAllMarketsAbovePayout(pool, AUTO_SCAN_START_MIN_PAYOUT);
+  assert.equal(picked.length, 10);
+  assert.equal(picked.includes('BORDER78_otc'), false);
+  assert.equal(picked.includes('DROP77_otc'), false);
+  assert.equal(picked.includes('CLOSED95_otc'), false);
+
+  // During scan: drops <=77% and closed, keeps 78%, auto-adds any open >=84%
+  const synced = syncAutoScanMarkets(pool, ['BORDER78_otc', 'DROP77_otc', 'DROP75_otc', 'CLOSED95_otc']);
+  assert.equal(synced.next.includes('BORDER78_otc'), true);
+  assert.equal(synced.next.includes('DROP77_otc'), false);
+  assert.equal(synced.next.includes('DROP75_otc'), false);
+  assert.equal(synced.next.includes('CLOSED95_otc'), false);
+  assert.equal(synced.next.length, 11); // 10 >=84% + BORDER78_otc
+});
+
+test('5-minute post-signal scan pause stays active for 5 minutes after signal then resumes automatically', () => {
+  const signalIssuedMs = 1_700_000_000_000;
+  const resumeAtMs = signalIssuedMs + POST_SIGNAL_PAUSE_MS;
+
+  // Even after signal settles 1 minute later, scan remains paused until issued + 5 minutes
+  assert.equal(
+    isSignalCyclePaused([{ finalOutcome: 'DIRECT_WIN' }], signalIssuedMs + 65_000, resumeAtMs),
+    true
+  );
+  assert.equal(
+    isSignalCyclePaused([{ finalOutcome: 'LOSS' }], resumeAtMs - 1_000, resumeAtMs),
+    true
+  );
+  // Exactly at 5 minutes elapsed, scan automatically resumes
+  assert.equal(
+    isSignalCyclePaused([{ finalOutcome: 'DIRECT_WIN' }], resumeAtMs, resumeAtMs),
+    false
+  );
+});
+
+test('partitionWarmupMarkets & scheduler wait until >=84% markets are warmed before allowing signal emission', () => {
+  assert.equal(MIN_WARMUP_CANDLES, 200);
+  const targets = ['EURUSD_otc', 'CHFJPY_otc', 'EURJPY_otc'];
+  const p1 = partitionWarmupMarkets(targets, { EURUSD_otc: 300, CHFJPY_otc: 24, EURJPY_otc: 0 });
+  assert.equal(p1.allWarmed, false);
+  assert.equal(p1.readyCount, 1);
+  assert.deepEqual(p1.coldSymbols, ['CHFJPY_otc', 'EURJPY_otc']);
+
+  const sessionStart = Math.floor(1_700_000_000_000 / 60_000) * 60_000;
+  const strongCand = makeCandidate({ rawConfidence: 88, validForSignal: true, payout: 90 });
+  const blockedDuringWarmup = evaluateWallClockScheduler({
+    nowMs: sessionStart + 55_000,
+    selectedSymbols: targets,
+    candidates: [strongCand],
+    signalsInCurrentBlock: 0,
+    hasActivePendingSignal: false,
+    warmupPending: { ready: p1.readyCount, total: p1.totalCount },
+    existingSignalKeys: new Set(),
+    sessionStartMs: sessionStart,
+    signalMode: 'auto_ai',
+  });
+  assert.equal(blockedDuringWarmup.action, 'WAIT');
+
+  const p2 = partitionWarmupMarkets(targets, { EURUSD_otc: 300, CHFJPY_otc: 300, EURJPY_otc: 300 });
+  assert.equal(p2.allWarmed, true);
+  assert.equal(p2.readyCount, 3);
+
+  const unlockedAfterWarmup = evaluateWallClockScheduler({
+    nowMs: sessionStart + 55_000,
+    selectedSymbols: targets,
+    candidates: [strongCand],
+    signalsInCurrentBlock: 0,
+    hasActivePendingSignal: false,
+    warmupPending: null,
+    existingSignalKeys: new Set(),
+    sessionStartMs: sessionStart,
+    signalMode: 'auto_ai',
+  });
+  assert.equal(unlockedAfterWarmup.action, 'PUBLISH_AUTO_AI');
+});
+
+
 

@@ -133,6 +133,9 @@ export interface OtcSignalEvaluationOutput {
   trend_m1: TrendState | null;
   trend_m5: TrendState | null;
   trend_m15: TrendState | null;
+  trend_m30?: TrendState | null;
+  trend_h1?: TrendState | null;
+  trend_h4?: TrendState | null;
   market_structure: string | null;
   support_zones: OtcEvaluationZone[];
   resistance_zones: OtcEvaluationZone[];
@@ -646,6 +649,9 @@ function makeNoTradeResult(
     trend_m1: base.trend_m1 ?? null,
     trend_m5: base.trend_m5 ?? null,
     trend_m15: base.trend_m15 ?? null,
+    trend_m30: base.trend_m30 ?? null,
+    trend_h1: base.trend_h1 ?? null,
+    trend_h4: base.trend_h4 ?? null,
     market_structure: base.market_structure ?? null,
     support_zones: base.support_zones ?? [],
     resistance_zones: base.resistance_zones ?? [],
@@ -1152,16 +1158,32 @@ export function evaluateOtcSignalContract(input: EvaluateOtcSignalInput): OtcSig
       notes.push(`Confirmed ${structure.lastBreak}`);
     }
 
-    // 2. Multi-timeframe alignment (15) — awards 0 when TF unavailable
+    // 2. Multi-timeframe alignment across 1m, 5m, 15m, 30m, 1h, 4h (15 pts max)
     const targetTrend: TrendState = bull ? 'BULLISH' : 'BEARISH';
-    if (m1Trend === targetTrend) total += 5;
+    const alignedHtfLabels: string[] = [];
+    if (m1Trend === targetTrend) total += 3;
     if (m5Trend === targetTrend) {
-      total += 5;
-      notes.push(`M5 trend aligned (${targetTrend})`);
+      total += 4;
+      alignedHtfLabels.push('M5');
     }
     if (m15Trend === targetTrend) {
-      total += 5;
-      notes.push(`M15 trend aligned (${targetTrend})`);
+      total += 3;
+      alignedHtfLabels.push('M15');
+    }
+    if (m30Trend === targetTrend) {
+      total += 2;
+      alignedHtfLabels.push('M30');
+    }
+    if (h1Trend === targetTrend) {
+      total += 2;
+      alignedHtfLabels.push('H1');
+    }
+    if (h4Trend === targetTrend) {
+      total += 1;
+      alignedHtfLabels.push('H4');
+    }
+    if (alignedHtfLabels.length > 0) {
+      notes.push(`MTF aligned (${alignedHtfLabels.join('+')} ${targetTrend})`);
     }
 
     // 3. Support and resistance (15)
@@ -1307,6 +1329,14 @@ export function evaluateOtcSignalContract(input: EvaluateOtcSignalInput): OtcSig
   if (m5Trend && m15Trend && m5Trend !== 'RANGING' && m15Trend !== 'RANGING' && m5Trend !== m15Trend) {
     contradictions.push(`M5 (${m5Trend}) contradicts M15 (${m15Trend})`);
   }
+  const winMacroOpp: string[] = [];
+  const winOppTrend: TrendState = winningSide === 'CALL' ? 'BEARISH' : 'BULLISH';
+  if (m30Trend === winOppTrend) winMacroOpp.push('M30');
+  if (h1Trend === winOppTrend) winMacroOpp.push('H1');
+  if (h4Trend === winOppTrend) winMacroOpp.push('H4');
+  if (winMacroOpp.length >= 2) {
+    contradictions.push(`${winMacroOpp.join('/')} macro trend opposes ${winningSide}`);
+  }
   if (winningSide === 'CALL' && bp.sr.obstructionForCall) {
     contradictions.push('Strong resistance directly overhead blocks CALL');
     rejections.push('RESISTANCE_OBSTRUCTION_FOR_CALL');
@@ -1337,9 +1367,6 @@ export function evaluateOtcSignalContract(input: EvaluateOtcSignalInput): OtcSig
   }
   if (expectedValue !== null && expectedValue < evMargin) {
     rejections.push('EXPECTED_VALUE_INSUFFICIENT');
-  }
-  if (symProf && typeof symProf.marketCooldownUntilMs === 'number' && symProf.marketCooldownUntilMs > nowMs) {
-    rejections.push('PAIR_15M_LOSS_COOLDOWN_ACTIVE');
   }
 
   const finalDecision: EvaluatorDecision =
@@ -1374,7 +1401,7 @@ export function evaluateOtcSignalContract(input: EvaluateOtcSignalInput): OtcSig
   const summaryBn =
     finalDecision === null
       ? `${input.asset ?? 'মার্কেট'} (${tfLabel}): মার্কেট অবস্থা ${marketRegime} / ${marketQuality}, ভলাটিলিটি ${volatility}। CALL স্কোর ${callScore.total}/100 এবং PUT স্কোর ${putScore.total}/100 — উপযুক্ত সেটআপের জন্য অটো স্ক্যান চলছে।`
-      : `${input.asset} (${tfLabel}): ${marketRegime} মার্কেটে ${finalDecision} সেটআপ শনাক্ত হয়েছে (${bestScore}/100 স্কোর, ${signalQuality})। M1=${m1Trend ?? 'N/A'}, M5=${m5Trend ?? 'N/A'}, M15=${m15Trend ?? 'N/A'}।`;
+      : `${input.asset} (${tfLabel}): ${marketRegime} মার্কেটে ${finalDecision} সেটআপ শনাক্ত হয়েছে (${bestScore}/100 স্কোর, ${signalQuality})। M1=${m1Trend ?? 'N/A'}, M5=${m5Trend ?? 'N/A'}, M15=${m15Trend ?? 'N/A'}, M30=${m30Trend ?? 'N/A'}, H1=${h1Trend ?? 'N/A'}, H4=${h4Trend ?? 'N/A'}।`;
 
   const reasonBn =
     finalDecision === null
@@ -1405,6 +1432,9 @@ export function evaluateOtcSignalContract(input: EvaluateOtcSignalInput): OtcSig
     trend_m1: m1Trend,
     trend_m5: m5Trend,
     trend_m15: m15Trend,
+    trend_m30: m30Trend,
+    trend_h1: h1Trend,
+    trend_h4: h4Trend,
     market_structure: `${structure.trend}${structure.lastBreak && structure.lastBreak !== 'NONE' ? ` · ${structure.lastBreak}` : ''}`,
     support_zones: supportZones,
     resistance_zones: resistanceZones,

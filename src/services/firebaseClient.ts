@@ -99,6 +99,10 @@ export interface SavedOtcSignal {
   candlePattern?: string;
   trendContext?: string;
   volatilityRegime?: string;
+  marketQuality?: string;
+  momentumLabel?: string;
+  mtfTrends?: Partial<Record<'1m' | '5m' | '15m' | '30m' | '1h' | '4h', 'BULLISH' | 'BEARISH' | 'RANGING'>>;
+  analysisSummaryBn?: string;
   directOutcome: 'PENDING' | 'WIN' | 'LOSS' | 'DRAW';
   mtgOutcome: 'NOT_NEEDED' | 'PENDING' | 'WIN' | 'LOSS' | 'DRAW';
   finalOutcome: SignalOutcome;

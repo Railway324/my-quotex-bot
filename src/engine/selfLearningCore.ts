@@ -2518,7 +2518,12 @@ export function evaluateAssistCandidate(
 
   // 2. Soft warning in ASSISTED mode from reviewed high-loss candidate traps (never hard-blocks!)
   if (appliedRuleIds.length === 0 && mode === 'ASSISTED' && profile.mistakePreventionEnabled) {
-    const trap = profile.candidateTraps.find((r) => matchesRule(r));
+    const trap = profile.candidateTraps.find((r) => {
+      const hasZone = r.applicableConditions.some((c) => c.startsWith('zone:'));
+      const hasSpecificRegime = Boolean(r.marketRegime && r.marketRegime !== 'ALL');
+      if (!hasZone && !hasSpecificRegime) return false;
+      return matchesRule(r);
+    });
     if (trap) {
       scoreDelta -= 4;
       warnings.push(`Self-Learning trap watch: ${trap.title} (${trap.lossCount} past losses)`);

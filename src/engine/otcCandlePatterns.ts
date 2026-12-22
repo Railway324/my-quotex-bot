@@ -349,9 +349,21 @@ export function evaluateEnhancedOtcConfluence(input: {
       conf += 4;
       reasons.push(`Solid confirmation candle body (${Math.round(c4.bodyRatio * 100)}%)`);
     }
-    if (trends['15m'] === (dir === 'UP' ? 'BULLISH' : 'BEARISH')) {
-      conf += 3;
-      reasons.push('15m higher-timeframe agreement');
+    const targetTrend = dir === 'UP' ? 'BULLISH' : 'BEARISH';
+    const oppTrend = dir === 'UP' ? 'BEARISH' : 'BULLISH';
+    const alignedHtf = (['15m', '30m', '1h', '4h'] as const).filter(
+      (tf) => trends[tf] === targetTrend
+    );
+    const opposedHtf = (['15m', '30m', '1h', '4h'] as const).filter(
+      (tf) => trends[tf] === oppTrend
+    );
+    if (alignedHtf.length > 0) {
+      conf += Math.min(5, alignedHtf.length * 2);
+      reasons.push(`HTF aligned (${alignedHtf.join('+')})`);
+    }
+    if (opposedHtf.length >= 2) {
+      conf = Math.max(58, conf - opposedHtf.length * 3);
+      trapWarnings.push(`HTF headwind (${opposedHtf.join('+')} opposing)`);
     }
 
     return {
@@ -519,6 +531,22 @@ export function evaluateEnhancedOtcConfluence(input: {
     ) {
       conf += 5;
       reasons.push('1m + 5m Multi-Timeframe aligned');
+    }
+    const targetTrend = dir === 'UP' ? 'BULLISH' : 'BEARISH';
+    const oppTrend = dir === 'UP' ? 'BEARISH' : 'BULLISH';
+    const alignedHtf = (['15m', '30m', '1h', '4h'] as const).filter(
+      (tf) => trends[tf] === targetTrend
+    );
+    const opposedHtf = (['15m', '30m', '1h', '4h'] as const).filter(
+      (tf) => trends[tf] === oppTrend
+    );
+    if (alignedHtf.length > 0) {
+      conf += Math.min(4, alignedHtf.length * 2);
+      reasons.push(`HTF aligned (${alignedHtf.join('+')})`);
+    }
+    if (opposedHtf.length >= 2) {
+      conf = Math.max(55, conf - opposedHtf.length * 3);
+      trapWarnings.push(`HTF headwind (${opposedHtf.join('+')} opposing)`);
     }
   }
 

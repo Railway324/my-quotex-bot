@@ -246,8 +246,8 @@ export function ProfileView({ ctx }: { ctx: SharedViewContext }) {
           {rulesOpen && (
             <div className="px-4 py-3 bg-[#070D19] text-xs text-slate-300 space-y-1.5 leading-relaxed">
               <div>• OTC Analysis uses strictly real PyQuotex OHLC candles displayed in UTC+6 Dhaka time.</div>
-              <div>• Markets dropping below 77% payout or closing are automatically deselected.</div>
-              <div>• 4-candle pattern + strict Hammer/Doji filter + Trendline + S/R + Trap avoidance checked 5s before close.</div>
+              <div>• Auto Scan loads all open ≥84% payout markets together; any market dropping to ≤77% or closing is automatically removed.</div>
+              <div>• After each signal, Auto Scan pauses for 5 minutes and automatically resumes once the 5m cooldown ends (unless stopped).</div>
               <div>
                 • AI Knowledge protected across Cloud, Server backup &amp; Local storage: {aiKnowledge.totalVerified} trades ({aiKnowledge.wins}W / {aiKnowledge.losses}L · {aiKnowledge.directWins} direct wins) and {aiKnowledge.learnedRules.length} active rules.
               </div>

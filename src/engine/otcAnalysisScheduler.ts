@@ -4,7 +4,10 @@ import type { SavedOtcSignal, SignalFrequencyMode } from '../services/firebaseCl
 export const TEN_MIN_WINDOW_MS = 10 * 60 * 1000;
 export const GUARANTEE_TRIGGER_MS = 9 * 60 * 1000; // Final minute of 10m cycle
 export const EARLY_HIGH_ACCURACY_MIN_SCORE = 80;
-export const MIN_PAYOUT_THRESHOLD = 77;
+export const MIN_PAYOUT_THRESHOLD = 78; // Markets <= 77% are excluded from scan
+export const AUTO_SCAN_START_MIN_PAYOUT = 84; // Auto scan includes all open markets >= 84%
+export const POST_SIGNAL_PAUSE_MS = 5 * 60 * 1000; // 5-minute scan pause after each signal
+export const MIN_WARMUP_CANDLES = 200; // Minimum 1m candles per >=84% market before analysis begins
 export const AUTO_RESELECT_MARKET_COUNT = 8;
 export const MTG_STAKE_MULTIPLIER = 2.2;
 const DEFAULT_LOSS_COOLDOWN_MS = 15 * 60 * 1000;
@@ -54,6 +57,9 @@ export interface MarketScanCandidate {
   blueprintSmcSummary?: string;
   blueprintPatternNames?: string[];
   mtfStatus?: MtfTimeframeStatus[];
+  marketQuality?: string;
+  momentumLabel?: string;
+  analysisSummaryBn?: string;
   blueprintSummary?: string;
 }
 
@@ -104,8 +110,106 @@ export function filterMarketsByMinPayout(
 }
 
 /**
+ * Selects ALL open markets whose live 1m payout meets or exceeds `minPayout` (default >= 84%),
+ * sorted by payout descending.
+ */
+export function pickAllMarketsAbovePayout(
+  markets: PyQuotexMarketItem[],
+  minPayout = AUTO_SCAN_START_MIN_PAYOUT
+): string[] {
+  return [...markets]
+    .filter((m) => m.isOpen && typeof m.payout1m === 'number' && m.payout1m >= minPayout)
+    .sort((a, b) => (b.payout1m ?? 0) - (a.payout1m ?? 0))
+    .map((m) => m.symbol);
+}
+
+/**
+ * Synchronizes the live Auto-Scan market pool:
+ * - Drops any closed market or any market whose payout dropped to <= 77% (< minKeepPayout=78).
+ * - Automatically adds all open markets with payout >= 84% (autoAddMinPayout).
+ */
+export function syncAutoScanMarkets(
+  markets: PyQuotexMarketItem[],
+  currentSelected: string[],
+  minKeepPayout = MIN_PAYOUT_THRESHOLD,
+  autoAddMinPayout = AUTO_SCAN_START_MIN_PAYOUT
+): {
+  next: string[];
+  droppedNames: string[];
+  addedNames: string[];
+} {
+  const bySymbol = new Map<string, PyQuotexMarketItem>(markets.map((m) => [m.symbol, m]));
+  const next: string[] = [];
+  const droppedNames: string[] = [];
+  const addedNames: string[] = [];
+
+  for (const sym of currentSelected) {
+    const item = bySymbol.get(sym);
+    if (!item) {
+      next.push(sym);
+      continue;
+    }
+    if (!item.isOpen || (typeof item.payout1m === 'number' && item.payout1m < minKeepPayout)) {
+      droppedNames.push(item.name);
+      continue;
+    }
+    if (!next.includes(sym)) {
+      next.push(sym);
+    }
+  }
+
+  const highPayoutOpen = [...markets]
+    .filter((m) => m.isOpen && typeof m.payout1m === 'number' && m.payout1m >= autoAddMinPayout)
+    .sort((a, b) => (b.payout1m ?? 0) - (a.payout1m ?? 0));
+
+  for (const m of highPayoutOpen) {
+    if (!next.includes(m.symbol)) {
+      next.push(m.symbol);
+      addedNames.push(m.name);
+    }
+  }
+
+  return { next, droppedNames, addedNames };
+}
+
+/**
+ * Splits active >=84% scan targets into warmed markets (>= minWarmupCandles) and cold markets needing backfill.
+ * Markets that exhausted retries (e.g. brand-new OTC pairs with <200 bars total) are marked settled so warm-up finishes cleanly.
+ */
+export function partitionWarmupMarkets(
+  targets: readonly string[],
+  candleCountBySymbol: Record<string, number | undefined>,
+  settledSymbols?: ReadonlySet<string>,
+  minWarmupCandles = MIN_WARMUP_CANDLES
+): {
+  readySymbols: string[];
+  coldSymbols: string[];
+  readyCount: number;
+  totalCount: number;
+  allWarmed: boolean;
+} {
+  const readySymbols: string[] = [];
+  const coldSymbols: string[] = [];
+  for (const sym of targets) {
+    const count = candleCountBySymbol[sym] ?? 0;
+    if (count >= minWarmupCandles || settledSymbols?.has(sym)) {
+      readySymbols.push(sym);
+    } else {
+      coldSymbols.push(sym);
+    }
+  }
+  return {
+    readySymbols,
+    coldSymbols,
+    readyCount: readySymbols.length,
+    totalCount: targets.length,
+    allWarmed: coldSymbols.length === 0,
+  };
+}
+
+/**
  * Selects the first `count` open markets meeting the minimum payout threshold,
- * ordered by open status first and payout descending (matching the UI Top 8 order).
+ * ordered by open status first and payout descending.
  */
 export function pickTopEligibleMarkets(
   markets: PyQuotexMarketItem[],
@@ -290,6 +394,30 @@ export function computeCandidateAccuracy(c: MarketScanCandidate): RankedOtcCandi
   if (typeof c.blueprintConflictScore === 'number' && c.blueprintConflictScore >= 0.45) stabilityScore -= 14;
   if (typeof c.blueprintAlignedGroups === 'number' && c.blueprintAlignedGroups >= 4) stabilityScore += 8;
 
+  // Multi-timeframe (1m / 5m / 15m / 30m / 1h / 4h) alignment & headwind evaluation
+  if (Array.isArray(c.mtfStatus) && c.mtfStatus.length > 0) {
+    const targetTrend = resolvedDirection === 'CALL' ? 'BULLISH' : 'BEARISH';
+    const oppTrend = resolvedDirection === 'CALL' ? 'BEARISH' : 'BULLISH';
+    const htfReady = c.mtfStatus.filter((tf) => tf.period > 60 && tf.sufficientForTrend);
+    const alignedHtf = htfReady.filter((tf) => tf.trend === targetTrend);
+    const opposedHtf = htfReady.filter((tf) => tf.trend === oppTrend);
+
+    if (alignedHtf.length >= 4) {
+      score += 6;
+      stabilityScore += 8;
+    } else if (alignedHtf.length >= 2) {
+      score += 3.5;
+      stabilityScore += 4;
+    }
+    if (opposedHtf.length >= 3) {
+      score -= 10;
+      stabilityScore -= 14;
+    } else if (opposedHtf.length >= 2) {
+      score -= 5;
+      stabilityScore -= 7;
+    }
+  }
+
   const accuracyScore = Number(Math.max(10, Math.min(98, score)).toFixed(1));
   return {
     ...c,
@@ -351,6 +479,35 @@ export function createOtcSignalRecord(
   const id = `${candidate.symbol}-${entryTimeSec}-${nowMs}`;
   const mtgTimeSec = entryTimeSec + 60;
   const expiryTimeSec = entryTimeSec + 60;
+  const mtfTrends: Partial<Record<'1m' | '5m' | '15m' | '30m' | '1h' | '4h', 'BULLISH' | 'BEARISH' | 'RANGING'>> = {};
+  if (Array.isArray(candidate.mtfStatus)) {
+    for (const tf of candidate.mtfStatus) {
+      if (tf.sufficientForTrend) {
+        mtfTrends[tf.label] = tf.trend;
+      }
+    }
+  }
+  const wantTrend = candidate.resolvedDirection === 'CALL' ? 'BULLISH' : 'BEARISH';
+  const alignedLabels = Array.isArray(candidate.mtfStatus)
+    ? candidate.mtfStatus.filter((tf) => tf.sufficientForTrend && tf.trend === wantTrend).map((tf) => tf.label)
+    : [];
+  const dirBn = candidate.resolvedDirection === 'CALL' ? 'আপট্রেন্ড / বাই (CALL)' : 'ডাউনট্রেন্ড / সেল (PUT)';
+  const structBn =
+    candidate.structureTrend === 'BULLISH'
+      ? 'বুলিশ স্ট্রাকচার (HH + HL)'
+      : candidate.structureTrend === 'BEARISH'
+      ? 'বেয়ারিশ স্ট্রাকচার (LH + LL)'
+      : 'রেঞ্জিং স্ট্রাকচার';
+  const zoneBn = candidate.snrZone ? candidate.snrZone.replace(/_/g, ' ') : 'মূল্য জোন';
+  const patBn = candidate.candlePattern ?? candidate.setupType ?? 'প্রাইস অ্যাকশন';
+  const mtfTextBn =
+    alignedLabels.length > 0
+      ? `${alignedLabels.length}টি টাইমফ্রেমে (${alignedLabels.join(', ')}) সামঞ্জস্যপূর্ণ মোমেন্টাম নিশ্চিত হয়েছে।`
+      : 'বর্তমান টাইমফ্রেম কনফ্লুয়েন্স অনুযায়ী এন্ট্রি তৈরি হয়েছে।';
+  const computedBnSummary =
+    candidate.analysisSummaryBn ??
+    `মার্কেট বর্তমানে ${dirBn} মুডে রয়েছে এবং ${structBn}${candidate.structureBreak ? ` (${candidate.structureBreak})` : ''} দেখা যাচ্ছে। প্রাইস ${zoneBn} এলাকায় ${patBn} কনফার্মেশন দিয়েছে। ${mtfTextBn}`;
+
   return {
     id,
     symbol: candidate.symbol,
@@ -369,12 +526,27 @@ export function createOtcSignalRecord(
     mode,
     trendLabel: candidate.trendLabel,
     reason: candidate.knowledgePlan ?? `Auto AI setup · ${candidate.trendLabel}`,
-    confirmations: candidate.confirmations.slice(0, 5),
+    confirmations: (() => {
+      const base = candidate.confirmations.slice(0, 5);
+      if (alignedLabels.length >= 2) {
+        const summary = `MTF ${alignedLabels.length}/6 (${alignedLabels.join('·')})`;
+        if (!base.some((item) => item.startsWith('MTF '))) {
+          return [summary, ...base].slice(0, 5);
+        }
+      }
+      return base;
+    })(),
     setupType: candidate.setupType,
     snrZone: candidate.snrZone,
     candlePattern: candidate.candlePattern,
     trendContext: candidate.trendContext ?? candidate.structureTrend,
     volatilityRegime: candidate.volatilityRegime,
+    marketQuality: candidate.marketQuality ?? (candidate.blockedByTrap ? 'NOISY' : 'CLEAN'),
+    momentumLabel:
+      candidate.momentumLabel ??
+      (candidate.resolvedDirection === 'CALL' ? 'BULLISH' : 'BEARISH'),
+    mtfTrends: Object.keys(mtfTrends).length > 0 ? mtfTrends : undefined,
+    analysisSummaryBn: computedBnSummary,
     directOutcome: 'PENDING',
     mtgOutcome: mtgEnabled ? 'PENDING' : 'NOT_NEEDED',
     finalOutcome: 'PENDING',
@@ -800,6 +972,7 @@ export interface WallClockSchedulerInput {
   signalsInCurrentBlock: number;
   hasActivePendingSignal: boolean;
   resultCooldownActive?: boolean;
+  warmupPending?: { ready: number; total: number } | null;
   hasSignalForTargetMinute?: boolean;
   existingSignalKeys: Set<string>;
   minAutoScore?: number;
@@ -872,7 +1045,18 @@ export function evaluateWallClockScheduler(
       candidate: null,
       entryTimeSec,
       ranked,
-      reason: 'Result arrived — resuming AI analysis for next signal...',
+      reason: 'Signal cooldown (5m pause) — scan will resume automatically.',
+    };
+  }
+
+  if (input.warmupPending && input.warmupPending.ready < input.warmupPending.total) {
+    return {
+      window,
+      action: 'WAIT',
+      candidate: null,
+      entryTimeSec,
+      ranked,
+      reason: `Warming up ≥84% markets (${input.warmupPending.ready}/${input.warmupPending.total}) — analysis starts once ready.`,
     };
   }
 

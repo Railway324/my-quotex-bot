@@ -1,9 +1,9 @@
 import React, { useMemo } from 'react';
 import { Check, Search } from 'lucide-react';
 import {
-  AUTO_RESELECT_MARKET_COUNT,
+  AUTO_SCAN_START_MIN_PAYOUT,
   MIN_PAYOUT_THRESHOLD,
-  pickTopEligibleMarkets,
+  pickAllMarketsAbovePayout,
   summarizeMarketStats,
 } from '../../engine/otcAnalysisScheduler';
 import { ColorSpinner } from './ColorSpinner';
@@ -109,12 +109,11 @@ export function MarketSelectorSection({
           <button
             type="button"
             onClick={() => {
-              const open = pickTopEligibleMarkets(
+              const highPayout = pickAllMarketsAbovePayout(
                 visibleMarkets,
-                AUTO_RESELECT_MARKET_COUNT,
-                MIN_PAYOUT_THRESHOLD
+                AUTO_SCAN_START_MIN_PAYOUT
               );
-              if (open.length > 0) onSetSelectedSymbols(open);
+              if (highPayout.length > 0) onSetSelectedSymbols(highPayout);
             }}
             className="rounded-lg border border-slate-800 bg-[#050912] hover:border-slate-600 px-2.5 py-1.5 font-medium text-slate-300 cursor-pointer whitespace-nowrap"
           >
@@ -222,7 +221,7 @@ export function MarketSelectorSection({
                       <span>{copy.pausedShort}</span>
                     </span>
                   ) : lowPayout ? (
-                    <span className="text-amber-400/90">Auto-off &lt;77%</span>
+                    <span className="text-amber-400/90">Auto-off ≤77%</span>
                   ) : mStats.total > 0 ? (
                     <span className="truncate">
                       <span className="text-[#16C784]">{mStats.wins}W</span>

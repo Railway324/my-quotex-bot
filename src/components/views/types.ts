@@ -84,6 +84,7 @@ export interface SharedViewContext {
   activePendingSignal: SavedOtcSignal | null;
   recentSettledSignal: SavedOtcSignal | null;
   isAnalysisPaused: boolean;
+  resultResumeAtMs: number | null;
   onDismissSpotlight: (id: string) => void;
   onDismissRecentResult: () => void;
   syncState: FirestoreSyncState;
