@@ -48,13 +48,13 @@ const PREVIEW_CACHE_TTL_MS = 20_000;
 const HIGH_PRIORITY_CACHE_TTL_MS = 5_000;
 const STALE_FALLBACK_MAX_MS = 240_000;
 const BACKFILL_COOLDOWN_MS = 18_000;
-const BACKFILL_STEP_DELAY_MS = 1_200;
+const BACKFILL_STEP_DELAY_MS = 750;
 const SHORT_HISTORY_BACKOFF_MS = 25_000;
 const COLD_HISTORY_BACKOFF_MS = 6_500;
 const TARGET_CHART_CANDLES = 300;
 const MAX_CACHED_CANDLES = 420;
-const MAX_UPSTREAM_CANDLE_CONCURRENCY = 1;
-const MAX_QUEUE_WAIT_MS = 22_000;
+const MAX_UPSTREAM_CANDLE_CONCURRENCY = 2;
+const MAX_QUEUE_WAIT_MS = 24_000;
 const CANDLE_CACHE_FILE = path.resolve(process.cwd(), 'data', 'pyquotex-candle-cache.json');
 
 interface BridgeConfig {
@@ -529,7 +529,13 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const preferTipOverHistory = Boolean(options?.preferTipOverHistory);
     const allowBackfill = options?.allowBackfill !== false;
     const cacheTtl = options?.maxAgeMs ?? (highPriority ? HIGH_PRIORITY_CACHE_TTL_MS : MERGED_CACHE_TTL_MS);
-    const effectiveCacheTtl = !fast && cached && cached.candles.length < 35 && requestedLimit >= 60 ? Math.min(cacheTtl, 2_500) : cacheTtl;
+    const minWarmBars = preferTipOverHistory ? 35 : 200;
+    const effectiveCacheTtl =
+      !fast && cached && cached.candles.length < minWarmBars && requestedLimit >= 60
+        ? preferTipOverHistory
+          ? Math.min(cacheTtl, 2_000)
+          : 0
+        : cacheTtl;
 
     // 1. Serve cached candles immediately (fast first paint!) and enqueue deep backfill up to 300 if short
     if (
@@ -1408,12 +1414,14 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const minConfidence = Number.isFinite(minConfidenceRaw)
       ? Math.max(50, Math.min(95, Math.floor(minConfidenceRaw)))
       : 68;
+    const isWarmup = req.query.warmup === '1' || req.query.warmup === 'true';
 
     const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 320, {
-      maxAgeMs: PREVIEW_CACHE_TTL_MS,
-      preferTipOverHistory: true,
+      maxAgeMs: isWarmup ? 45_000 : PREVIEW_CACHE_TTL_MS,
+      preferTipOverHistory: !isWarmup,
+      highPriority: isWarmup,
       allowBackfill: true,
-      historyTimeoutMs: 16_000,
+      historyTimeoutMs: isWarmup ? 18_000 : 14_000,
     });
     if (!upstream.ok) {
       res.json({
@@ -1491,6 +1499,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       res.json({
         ok: false,
         engineBlocked: true,
+        candleCount: normalized.length,
         qualityStatus: converted.validation.qualityStatus,
         validation: converted.validation,
         structure,

@@ -173,6 +173,46 @@ export function syncAutoScanMarkets(
 }
 
 /**
+ * Prunes the currently locked Auto-Scan market pool DURING an active scan cycle:
+ * - Removes any closed market or any market whose payout dropped to <= 77% (< minKeepPayout=78).
+ * - NEVER adds new markets whose payout newly reached >= 84% mid-scan (wait until next scan cycle).
+ */
+export function pruneActiveScanMarkets(
+  markets: PyQuotexMarketItem[],
+  currentSelected: string[],
+  minKeepPayout = MIN_PAYOUT_THRESHOLD
+): {
+  next: string[];
+  droppedNames: string[];
+} {
+  const { kept, dropped } = filterMarketsByMinPayout(currentSelected, markets, minKeepPayout);
+  return {
+    next: kept,
+    droppedNames: dropped.map((d) => d.name),
+  };
+}
+
+/**
+ * Refreshes the market pool when starting a NEW Auto-Scan cycle (at initial Start or after the 5m pause):
+ * picks all currently open markets with payout >= autoStartMinPayout (84%).
+ */
+export function selectNextScanCycleMarkets(
+  markets: PyQuotexMarketItem[],
+  currentSelected: string[],
+  minKeepPayout = MIN_PAYOUT_THRESHOLD,
+  autoStartMinPayout = AUTO_SCAN_START_MIN_PAYOUT
+): string[] {
+  if (markets.length === 0) {
+    return currentSelected;
+  }
+  const highPayout = pickAllMarketsAbovePayout(markets, autoStartMinPayout);
+  if (highPayout.length > 0) {
+    return highPayout;
+  }
+  return filterMarketsByMinPayout(currentSelected, markets, minKeepPayout).kept;
+}
+
+/**
  * Splits active >=84% scan targets into warmed markets (>= minWarmupCandles) and cold markets needing backfill.
  * Markets that exhausted retries (e.g. brand-new OTC pairs with <200 bars total) are marked settled so warm-up finishes cleanly.
  */

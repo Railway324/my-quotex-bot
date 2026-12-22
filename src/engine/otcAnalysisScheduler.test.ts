@@ -14,9 +14,11 @@ import {
   isSignalCyclePaused,
   partitionWarmupMarkets,
   pickAllMarketsAbovePayout,
+  pruneActiveScanMarkets,
   rankOtcCandidates,
   resolveUnverifiablePendingSignal,
   sanitizeCandlesForChart,
+  selectNextScanCycleMarkets,
   selectReplenishmentMarkets,
   settleOtcSignal,
   summarizeAccountPerformance,
@@ -401,6 +403,41 @@ test('partitionWarmupMarkets & scheduler wait until >=84% markets are warmed bef
   });
   assert.equal(unlockedAfterWarmup.action, 'PUBLISH_AUTO_AI');
 });
+
+test('mid-scan pool locks against new >=84% markets, drops <=77%/closed, and picks new >=84% on next cycle', () => {
+  const mk = (symbol: string, payout1m: number, isOpen = true): PyQuotexMarketItem => ({
+    symbol,
+    name: symbol,
+    marketType: 'OTC',
+    isOpen,
+    payout1m,
+    payout5m: payout1m,
+    source: 'pyquotex',
+  });
+
+  // Initial cycle start: PAIR_A (86%) and PAIR_B (84%) are selected; PAIR_C (80%) is NOT selected
+  const startPool = [mk('PAIR_A_otc', 86), mk('PAIR_B_otc', 84), mk('PAIR_C_otc', 80)];
+  const cycle1Selected = pickAllMarketsAbovePayout(startPool, AUTO_SCAN_START_MIN_PAYOUT);
+  assert.deepEqual(cycle1Selected, ['PAIR_A_otc', 'PAIR_B_otc']);
+
+  // Mid-scan update: PAIR_B drops to 77% (excluded), PAIR_C rises to 90% (>=84%, MUST NOT be added mid-scan!)
+  const midScanPool = [mk('PAIR_A_otc', 82), mk('PAIR_B_otc', 77), mk('PAIR_C_otc', 90), mk('PAIR_D_otc', 88)];
+  const pruned = pruneActiveScanMarkets(midScanPool, cycle1Selected, MIN_PAYOUT_THRESHOLD);
+  assert.deepEqual(pruned.next, ['PAIR_A_otc']);
+  assert.deepEqual(pruned.droppedNames, ['PAIR_B_otc']);
+  assert.equal(pruned.next.includes('PAIR_C_otc'), false);
+  assert.equal(pruned.next.includes('PAIR_D_otc'), false);
+
+  // Next scan cycle starts (e.g. after 5m pause): now newly qualified >=84% pairs PAIR_C and PAIR_D are picked
+  const cycle2Selected = selectNextScanCycleMarkets(
+    midScanPool,
+    pruned.next,
+    MIN_PAYOUT_THRESHOLD,
+    AUTO_SCAN_START_MIN_PAYOUT
+  );
+  assert.deepEqual(cycle2Selected, ['PAIR_C_otc', 'PAIR_D_otc']);
+});
+
 
 
 
