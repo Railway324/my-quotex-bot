@@ -1,6 +1,6 @@
 // Safe minimal PWA service worker for OTC analysis.
 // Never caches /api/*, /ws/*, or Firebase endpoints so live trading data stays 100% real-time.
-const CACHE_NAME = 'otc-analysis-shell-v1';
+const CACHE_NAME = 'otc-analysis-shell-v2';
 const SHELL_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -52,18 +52,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Network-first for published JS/CSS/icons so re-publishes take effect immediately
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const fetchPromise = fetch(req)
-        .then((res) => {
-          if (res && res.ok && res.type === 'basic') {
-            const clone = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => undefined);
-          }
-          return res;
-        })
-        .catch(() => cached || Response.error());
-      return cached || fetchPromise;
-    })
+    fetch(req)
+      .then((res) => {
+        if (res && res.ok && res.type === 'basic') {
+          const clone = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => undefined);
+        }
+        return res;
+      })
+      .catch(() => caches.match(req).then((cached) => cached || Response.error()))
   );
 });

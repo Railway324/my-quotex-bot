@@ -486,7 +486,7 @@ export interface MtfTimeframeStatus {
 }
 
 export const MTF_TIMEFRAME_SPECS: readonly MtfTimeframeSpec[] = [
-  { key: 'm1', period: 60, label: '1m', targetCandles: 300, ttlMs: 15_000 },
+  { key: 'm1', period: 60, label: '1m', targetCandles: 180, ttlMs: 15_000 },
   { key: 'm5', period: 300, label: '5m', targetCandles: 120, ttlMs: 60_000 },
   { key: 'm15', period: 900, label: '15m', targetCandles: 120, ttlMs: 180_000 },
   { key: 'm30', period: 1800, label: '30m', targetCandles: 100, ttlMs: 300_000 },
@@ -503,7 +503,7 @@ export function getMtfSpecByPeriod(period: number): MtfTimeframeSpec | undefined
 }
 
 export function getTargetCandlesForPeriod(period: number): number {
-  return getMtfSpecByPeriod(period)?.targetCandles ?? 300;
+  return getMtfSpecByPeriod(period)?.targetCandles ?? 180;
 }
 
 /**

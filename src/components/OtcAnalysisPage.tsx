@@ -563,7 +563,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
       try {
         const previewCtrl = new AbortController();
-        const previewTimer = setTimeout(() => previewCtrl.abort(), isWarmup ? 28_000 : 24_000);
+        const previewTimer = setTimeout(() => previewCtrl.abort(), isWarmup ? 32_000 : 30_000);
         const previewRes = await fetch(
           `/api/pyquotex/analyze-preview?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&minConfidence=64&payout=${encodeURIComponent(String(payout))}${isWarmup ? '&warmup=1' : ''}`,
           { cache: 'no-store', signal: previewCtrl.signal }
@@ -927,7 +927,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       const pendingTargets = targets.filter((sym) => {
         if (sym === focusedSymbolRef.current) return false;
         const cached = clientCandleCacheRef.current.get(`${sym}:${period}`);
-        return !cached || cached.candles.length < 300 || now - cached.fetchedAtMs > 25_000;
+        return !cached || cached.candles.length < 180 || now - cached.fetchedAtMs > 25_000;
       });
       if (pendingTargets.length === 0) return;
 
@@ -938,12 +938,12 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           const inferredType: PyQuotexMarketType = sym.endsWith('_otc') ? 'OTC' : 'REAL';
           const cacheKey = `${sym}:${period}`;
           const existing = clientCandleCacheRef.current.get(cacheKey);
-          const needsDeep = !existing || existing.candles.length < 300;
+          const needsDeep = !existing || existing.candles.length < 180;
           try {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), 16000);
             const res = await fetch(
-              `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=300&fast=1${
+              `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=180&fast=1${
                 needsDeep ? '&backfill=1' : ''
               }`,
               { cache: 'no-store', signal: controller.signal }
@@ -960,7 +960,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               existing && existing.candles.length > 0
                 ? mergePyQuotexCandles(existing.candles, incoming, period, {
                     nowSec: Math.floor(Date.now() / 1000),
-                    limit: 420,
+                    limit: 260,
                   })
                 : incoming;
             clientCandleCacheRef.current.set(cacheKey, {
@@ -1002,11 +1002,11 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       const inferredType: PyQuotexMarketType = focusedSymbol.endsWith('_otc') ? 'OTC' : 'REAL';
       const cachedEntry = clientCandleCacheRef.current.get(chartKey);
       const hasCached = Boolean(cachedEntry && cachedEntry.candles.length > 0);
-      const needsDeepHistory = !cachedEntry || cachedEntry.candles.length < 300;
+      const needsDeepHistory = !cachedEntry || cachedEntry.candles.length < 180;
       if (!silent && !hasCached) setChartLoading(true);
       try {
         const res = await fetch(
-          `/api/pyquotex/candles?symbol=${encodeURIComponent(focusedSymbol)}&marketType=${inferredType}&period=${period}&limit=300&priority=high${
+          `/api/pyquotex/candles?symbol=${encodeURIComponent(focusedSymbol)}&marketType=${inferredType}&period=${period}&limit=180&priority=high${
             needsDeepHistory ? '&backfill=1' : ''
           }${!hasCached && !silent && aiRunningRef.current ? '&fast=1' : ''}`,
           { cache: 'no-store' }
@@ -1236,7 +1236,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
             setCandles((prev) => {
               const merged = mergePyQuotexCandles(prev, [brokerCandle], period, {
                 nowSec: Math.floor((tsMs < 1e12 ? tsMs * 1000 : tsMs) / 1000),
-                limit: 420,
+                limit: 260,
               });
               const next =
                 p !== null && p !== brokerCandle.close
@@ -1723,7 +1723,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
     const token = ++aiRunTokenRef.current;
     const MAX_PARALLEL_SCANS = 2;
-    const STALE_SCAN_AGE_MS = 75_000;
+    const STALE_SCAN_AGE_MS = 180_000;
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     let lastBatchReady = 0;
     let lastBatchError: string | null = null;

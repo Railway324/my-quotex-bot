@@ -185,7 +185,7 @@ test('refuses feeding invalid/disconnected PyQuotex data to AI engine, passes va
 });
 
 test('multi-timeframe targets cover 1m, 5m, 15m, 30m, 1h, and 4h with sensible caps', () => {
-  assert.equal(getTargetCandlesForPeriod(60), 300);
+  assert.equal(getTargetCandlesForPeriod(60), 180);
   assert.equal(getTargetCandlesForPeriod(300), 120);
   assert.equal(getTargetCandlesForPeriod(900), 120);
   assert.equal(getTargetCandlesForPeriod(1800), 100);

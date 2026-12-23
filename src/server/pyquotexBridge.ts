@@ -52,8 +52,8 @@ const BACKFILL_STEP_DELAY_MS = 750;
 const SHORT_HISTORY_BACKOFF_MS = 25_000;
 const COLD_HISTORY_BACKOFF_MS = 6_500;
 const PLATEAU_BACKFILL_COOLDOWN_MS = 60_000;
-const TARGET_CHART_CANDLES = 300;
-const MAX_CACHED_CANDLES = 420;
+const TARGET_CHART_CANDLES = 180;
+const MAX_CACHED_CANDLES = 260;
 // Remote Python service holds a single asyncio _candle_lock; serializing in Node prevents 2nd calls from timing out on lock wait.
 const MAX_UPSTREAM_CANDLE_CONCURRENCY = 1;
 const MAX_QUEUE_WAIT_MS = 28_000;
@@ -640,7 +640,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
               symbol,
               marketType,
               period: String(period),
-              limit: String(150),
+              limit: String(Math.min(targetForPeriod, TARGET_CHART_CANDLES)),
             }).toString()}`,
             undefined,
             REQUEST_TIMEOUT_MS
@@ -1508,7 +1508,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const isWarmup = req.query.warmup === '1' || req.query.warmup === 'true';
 
     const previewCacheKey = `${check.symbol}:${check.marketType}:${period}`;
-    const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 320, {
+    const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 200, {
       maxAgeMs: isWarmup ? 45_000 : PREVIEW_CACHE_TTL_MS,
       preferTipOverHistory: !isWarmup,
       preferFastWarmup: isWarmup,
@@ -1766,7 +1766,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       return;
     }
 
-    const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 320, {
+    const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 200, {
       maxAgeMs: PREVIEW_CACHE_TTL_MS,
       preferTipOverHistory: true,
       allowBackfill: true,
@@ -1919,7 +1919,11 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       };
     },
     fetchCandles: async (symbol, marketType, period, limit) => {
-      const res = await fetchMergedCandles(symbol, marketType, period, limit);
+      // Yield the single-flight Render candle lock whenever the main dashboard Auto AI scan or chart view is actively fetching
+      if (Date.now() - lastForegroundFetchAtMs < 10_000) {
+        return { ok: false, error: 'Yielded to active dashboard scan.' };
+      }
+      const res = await fetchMergedCandles(symbol, marketType, period, Math.min(limit, 200));
       if (!res.ok) return { ok: false, error: res.error };
       return { ok: true, data: res.data };
     },

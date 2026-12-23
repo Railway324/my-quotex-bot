@@ -303,7 +303,7 @@ export function registerPyQuotexSniper(app: Express, deps: PyQuotexSniperDeps): 
         const check = validatePyQuotexSymbolAndCategory(sym, marketType);
         if (!check.ok) continue;
 
-        const res = await deps.fetchCandles(sym, marketType, 60, 320);
+        const res = await deps.fetchCandles(sym, marketType, 60, 200);
         if (runGen !== scanGeneration || (!forceManual && !state.config.marketScanEnabled)) break;
         if (!res.ok) {
           lastFeedError = res.error;
