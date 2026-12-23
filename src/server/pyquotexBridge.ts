@@ -1828,11 +1828,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
       return;
     }
-    const clearedKeys = clearSessionCandles();
-    if (config.enabled && config.serviceUrl) {
-      void proxyJson('/api/pyquotex/session-reset', { method: 'POST' }, 2_500);
-    }
-    res.json({ ok: true, clearedKeys });
+    // Preserve warm server and shared Render caches across reloads, mobile backgrounding, and Preview/Published switches
+    res.json({ ok: true, clearedKeys: 0, preservedSharedCache: true });
   });
 
   app.post('/api/pyquotex/reconnect', async (req: Request, res: Response) => {

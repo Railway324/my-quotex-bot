@@ -263,21 +263,14 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     return () => clearInterval(id);
   }, []);
 
-  // Wipe ephemeral candle caches & stop background PyQuotex streams when exiting app (never deletes Firestore AI Knowledge!)
+  // Clear only this tab's local in-memory cache on exit; never wipe shared server/Render live candle streams
   useEffect(() => {
-    const cleanupSessionCandles = () => {
+    const clearLocalTabCache = () => {
       clientCandleCacheRef.current.clear();
-      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-        navigator.sendBeacon('/api/pyquotex/session-cleanup');
-      } else {
-        void fetch('/api/pyquotex/session-cleanup', { method: 'POST', keepalive: true }).catch(() => {});
-      }
     };
-    window.addEventListener('pagehide', cleanupSessionCandles);
-    window.addEventListener('beforeunload', cleanupSessionCandles);
+    window.addEventListener('pagehide', clearLocalTabCache);
     return () => {
-      window.removeEventListener('pagehide', cleanupSessionCandles);
-      window.removeEventListener('beforeunload', cleanupSessionCandles);
+      window.removeEventListener('pagehide', clearLocalTabCache);
     };
   }, []);
 

@@ -197,6 +197,7 @@ export function registerPyQuotexSniper(app: Express, deps: PyQuotexSniperDeps): 
   let lastMarketsAttemptMs = 0;
   let lastFeedError: string | null = null;
   let lastScanMs = 0;
+  let lastConsoleActivityMs = 0;
   let scanInFlight = false;
   let scanGeneration = 0;
   let lockedCandidateSymbol: string | null = null;
@@ -442,9 +443,11 @@ export function registerPyQuotexSniper(app: Express, deps: PyQuotexSniperDeps): 
 
     settlePendingSignals(nowMs);
 
-    // Kick off multi-market scanning cleanly only when Market Scan is ON
+    // Only poll Render from the isolated #console sniper when #console is actively open (prevents hidden duplicate load on Render)
+    const consoleActive = nowMs - lastConsoleActivityMs < 45_000;
     const scanIntervalMs = clock.isLockWindow || clock.isPublishWindow ? 3_000 : 8_000;
     if (
+      consoleActive &&
       state.config.marketScanEnabled &&
       deps.isEnabled() &&
       deps.isConfigured() &&
@@ -555,15 +558,9 @@ export function registerPyQuotexSniper(app: Express, deps: PyQuotexSniperDeps): 
   }
 
   // Persistent 1-second server loop (completely isolated from main dashboard sniper)
+  // Does NOT hammer shared Render PyQuotex service on boot unless a user actively opens #console
   const loopId = setInterval(tickSniperEngine, 1000);
   loopId.unref?.();
-  if (state.config.marketScanEnabled) {
-    void syncMarketsIfNeeded(true).then(() => {
-      if (state.config.marketScanEnabled) {
-        void scanAllSelectedMarkets();
-      }
-    });
-  }
 
   function buildSnapshot() {
     const nowMs = Date.now();
@@ -609,6 +606,7 @@ export function registerPyQuotexSniper(app: Express, deps: PyQuotexSniperDeps): 
   }
 
   app.get('/api/pyquotex/sniper/state', (_req: Request, res: Response) => {
+    lastConsoleActivityMs = Date.now();
     res.json(buildSnapshot());
   });
 
@@ -617,6 +615,7 @@ export function registerPyQuotexSniper(app: Express, deps: PyQuotexSniperDeps): 
       res.status(403).json({ ok: false, error: 'Cross-origin request rejected.' });
       return;
     }
+    lastConsoleActivityMs = Date.now();
     state.sniperStatus = 'ACTIVE';
     savePersistedState(state);
     if (state.config.marketScanEnabled) {

@@ -105,7 +105,7 @@ class PyQuotexConnector:
         self._shutdown_event = asyncio.Event()
         self._active_streams: Set[Tuple[str, int]] = set()
         self._active_streams_last_used_ms: Dict[Tuple[str, int], int] = {}
-        self._MAX_ACTIVE_STREAMS: int = 12
+        self._MAX_ACTIVE_STREAMS: int = 24
         self._realtime_last_seen_ms: Dict[str, int] = {}
         self._instruments_cache: List[Dict[str, Any]] = []
         self._instruments_cached_at_ms: int = 0
@@ -639,12 +639,12 @@ class PyQuotexConnector:
             cached_existing = self._candle_cache.get((symbol, period), [])
             now_sec = int(time.time())
             recv_ms = int(time.time() * 1000)
-            # When cache is already warm (>=300) on a normal poll, fetch a fast tip slice instead of huge offset
+            # When cache is already warm (>=180) on a normal poll, fetch a fast tip slice instead of huge offset
             if before is None:
-                if not deep_history and len(cached_existing) >= 300:
+                if not deep_history and len(cached_existing) >= 180:
                     primary_count = min(bounded_limit, 25)
                 else:
-                    primary_count = min(bounded_limit, 150) if not deep_history else min(bounded_limit, 320)
+                    primary_count = min(bounded_limit, 180) if not deep_history else min(bounded_limit, 240)
                 raw_candles: Any = []
                 try:
                     raw_candles = await asyncio.wait_for(
@@ -694,7 +694,7 @@ class PyQuotexConnector:
                 collected,
                 limit=self._MAX_CACHED_CANDLES,
             )
-            target_bars = bounded_limit if deep_history else min(bounded_limit, 300)
+            target_bars = bounded_limit if deep_history else min(bounded_limit, 180)
             needs_backfill = len(working) < target_bars or (before is not None)
 
             if needs_backfill:
