@@ -20,14 +20,21 @@ function resolveRoute(): AppRoute {
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [route, setRoute] = useState<AppRoute>(resolveRoute);
 
   useEffect(() => {
     initAnalyticsSafely();
-    const unsub = subscribeAuth((currentUser) => {
-      setUser(currentUser);
-      setAuthReady(true);
-    });
+    const unsub = subscribeAuth(
+      (currentUser) => {
+        setUser(currentUser);
+        if (currentUser) setAuthNotice(null);
+        setAuthReady(true);
+      },
+      (blockedMsg) => {
+        setAuthNotice(blockedMsg);
+      }
+    );
     return () => unsub();
   }, []);
 
@@ -58,7 +65,15 @@ export default function App() {
   }
 
   if (!user) {
-    return <AuthScreen onAuthenticated={() => navigate('main')} />;
+    return (
+      <AuthScreen
+        initialError={authNotice}
+        onAuthenticated={() => {
+          setAuthNotice(null);
+          navigate('main');
+        }}
+      />
+    );
   }
 
   return (

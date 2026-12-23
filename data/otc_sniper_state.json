@@ -660,9 +660,16 @@
   },
   "quotaState": {
     "utcDayKey": "2026-12-22",
-    "freePlanLimitReached": false,
+    "freePlanLimitReached": true,
     "unlockedSymbols": [],
-    "accountQuotas": {}
+    "accountQuotas": {
+      "k_013b193fcff771a2": {
+        "freePlanLimitReached": false,
+        "unlockedSymbols": [],
+        "probedToday": true,
+        "invalid": true
+      }
+    }
   },
   "biquoteSeeded": true
 }

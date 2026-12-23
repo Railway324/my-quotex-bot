@@ -3,14 +3,14 @@ import {
   computeEmaSeries,
   detectSwingClusters,
   type SimpleBar,
-} from './candleAnalyzer';
+} from './candleAnalyzer.ts';
 import {
   classifyQualityTier,
   type AnalyzedOtcCandle,
   type OtcMarketConditionReport,
   type OtcMultiTimeframeReport,
   type OtcStrategyResult,
-} from './types';
+} from './types.ts';
 
 function makeWait(
   id: OtcStrategyResult['id'],

@@ -9,7 +9,7 @@ import { registerSelfLearningRoutes } from './src/server/selfLearningRoutes.ts';
 import { GeminiOtcAnalyst } from './src/server/geminiAnalyst.ts';
 import { SniperService } from './src/server/sniperService.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const ALLOWED_TFS = new Set<Timeframe>(['1m', '5m', '15m', '30m', '1h', '4h']);
 
 async function startServer() {

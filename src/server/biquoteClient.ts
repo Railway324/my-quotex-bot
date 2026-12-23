@@ -66,7 +66,13 @@ export class BiquoteClient {
   private ohlcRefreshTimer: NodeJS.Timeout | null = null;
   private onTickHooks = new Set<(tick: BiquoteTick) => void>();
 
-  constructor(private readonly baseUrl = BIQUOTE_BASE_URL, private readonly hubUrl = BIQUOTE_HUB_URL) {}
+  private readonly baseUrl: string;
+  private readonly hubUrl: string;
+
+  constructor(baseUrl = BIQUOTE_BASE_URL, hubUrl = BIQUOTE_HUB_URL) {
+    this.baseUrl = baseUrl;
+    this.hubUrl = hubUrl;
+  }
 
   public onTick(fn: (tick: BiquoteTick) => void): () => void {
     this.onTickHooks.add(fn);

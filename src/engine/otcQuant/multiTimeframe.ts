@@ -1,10 +1,10 @@
-import { computeAtrSeries, computeEmaSeries, detectSwingClusters, type SimpleBar } from './candleAnalyzer';
+import { computeAtrSeries, computeEmaSeries, detectSwingClusters, type SimpleBar } from './candleAnalyzer.ts';
 import type {
   OtcDirection,
   OtcMultiTimeframeReport,
   OtcTimeframeKey,
   OtcTimeframeSummary,
-} from './types';
+} from './types.ts';
 
 const TF_SECONDS: Record<OtcTimeframeKey, number> = {
   '1m': 60,

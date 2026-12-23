@@ -1,6 +1,6 @@
-import type { PersistentAiKnowledgeState } from './aiKnowledgeEngine';
-import type { SavedOtcSignal } from '../services/firebaseClient';
-import { MTG_STAKE_MULTIPLIER, type RankedOtcCandidate } from './otcAnalysisScheduler';
+import type { PersistentAiKnowledgeState } from './aiKnowledgeEngine.ts';
+import type { SavedOtcSignal } from '../services/firebaseClient.ts';
+import { MTG_STAKE_MULTIPLIER, type RankedOtcCandidate } from './otcAnalysisScheduler.ts';
 
 export const MIN_TRADE_STAKE = 1;
 

@@ -7,7 +7,7 @@ import {
   type OtcSignalDecision,
   type OtcStrategyId,
   type OtcStrategyResult,
-} from './types';
+} from './types.ts';
 
 export const OTC_SIGNAL_DISCLAIMER =
   'Quality score measures rule & timeframe alignment only — never a guaranteed winning probability.';

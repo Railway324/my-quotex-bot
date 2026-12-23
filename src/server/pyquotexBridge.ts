@@ -41,8 +41,8 @@ import type { Candle, TrendState } from '../engine/types.ts';
 import { getSharedAiKnowledgeSnapshot } from './aiKnowledgeRoutes.ts';
 
 const REQUEST_TIMEOUT_MS = 14_000;
-const HISTORY_TIMEOUT_MS = 14_000;
-const BG_HISTORY_TIMEOUT_MS = 11_000;
+const HISTORY_TIMEOUT_MS = 18_000;
+const BG_HISTORY_TIMEOUT_MS = 16_000;
 const MERGED_CACHE_TTL_MS = 15_000;
 const PREVIEW_CACHE_TTL_MS = 20_000;
 const HIGH_PRIORITY_CACHE_TTL_MS = 5_000;
@@ -533,6 +533,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       highPriority?: boolean;
       fast?: boolean;
       preferTipOverHistory?: boolean;
+      preferFastWarmup?: boolean;
       maxAgeMs?: number;
       historyTimeoutMs?: number;
     }
@@ -545,6 +546,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const highPriority = Boolean(options?.highPriority);
     const fast = Boolean(options?.fast);
     const preferTipOverHistory = Boolean(options?.preferTipOverHistory);
+    const preferFastWarmup = Boolean(options?.preferFastWarmup);
     const allowBackfill = options?.allowBackfill !== false;
     const plateauUntil = historyPlateauUntil.get(cacheKey) ?? 0;
     const isPlateaued = nowMs < plateauUntil;
@@ -629,18 +631,16 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         let upstream: { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string };
         const histTimeout = options?.historyTimeoutMs ?? HISTORY_TIMEOUT_MS;
         let ranDeepHistory = false;
-        if (!forceFresh && !fast && !preferTipOverHistory && !alreadyProbed && isShortHistory) {
-          // Fast warm-up path: fetch /candles?limit=140 first (matches Python primary_count<=150 so full streams exit without chunk loops).
-          // Escalate to /candles/history only if the fast call returned cleanly with < 4 bars in < 4.5s (never stack slow calls).
-          historyInitialTried.add(cacheKey);
-          const fastWarmLimit = 140;
+        if (preferFastWarmup && !forceFresh && !fast && !alreadyProbed && isShortHistory) {
+          // Fast warm-up path (warmup=1 ONLY): fetch /candles?limit=150 quickly without falsely marking deep history as tried.
+          // Escalate immediately to /candles/history if the fast call returned cleanly with < 10 bars in < 4.5s.
           const fastStartedAt = Date.now();
           upstream = await proxyJson(
             `/api/pyquotex/candles?${new URLSearchParams({
               symbol,
               marketType,
               period: String(period),
-              limit: String(fastWarmLimit),
+              limit: String(150),
             }).toString()}`,
             undefined,
             REQUEST_TIMEOUT_MS
@@ -650,8 +650,9 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
             upstreamTimedOut = true;
           }
           const fastArr = upstream.ok && Array.isArray(upstream.data.candles) ? upstream.data.candles : [];
-          if (upstream.ok && fastArr.length < 4 && fastElapsedMs < 4_500) {
+          if (upstream.ok && fastArr.length < 10 && fastElapsedMs < 4_500) {
             ranDeepHistory = true;
+            historyInitialTried.add(cacheKey);
             const histFallback = await proxyJson(
               `/api/pyquotex/candles/history?${new URLSearchParams({
                 symbol,
@@ -660,7 +661,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
                 limit: String(Math.min(Math.max(targetForCall, targetForPeriod) + 20, MAX_CACHED_CANDLES)),
               }).toString()}`,
               undefined,
-              Math.min(histTimeout, 8_500)
+              Math.min(histTimeout, 12_000)
             );
             if (histFallback.ok) {
               upstream = histFallback;
@@ -809,12 +810,13 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           });
         }
 
-        const didDeepProbe = ranDeepHistory || historyInitialTried.has(cacheKey);
+        const beforeLen = curCached?.candles.length ?? 0;
+        const grewFromDeep = ranDeepHistory && merged.length > beforeLen + 1;
         if (merged.length >= targetForPeriod) {
           shortHistoryRetryAfter.delete(cacheKey);
           historyPlateauUntil.delete(cacheKey);
-        } else if (didDeepProbe && merged.length >= 6 && merged.length < 35) {
-          // Broker currently caps cold history to ~6-34 bars; avoid spinning every 6.5s for zero gain
+        } else if (ranDeepHistory && !grewFromDeep && merged.length >= 6 && merged.length < 35) {
+          // Only cool down after a REAL /candles/history call ran and returned no additional bars
           historyPlateauUntil.set(cacheKey, Date.now() + PLATEAU_BACKFILL_COOLDOWN_MS);
           shortHistoryRetryAfter.set(cacheKey, Date.now() + PLATEAU_BACKFILL_COOLDOWN_MS);
         } else if (allowBackfill && !forceFresh && merged.length < targetForPeriod) {
@@ -1509,11 +1511,12 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 320, {
       maxAgeMs: isWarmup ? 45_000 : PREVIEW_CACHE_TTL_MS,
       preferTipOverHistory: !isWarmup,
+      preferFastWarmup: isWarmup,
       highPriority: isWarmup,
-      allowBackfill: !isWarmup,
-      historyTimeoutMs: isWarmup ? 10_500 : 12_000,
+      allowBackfill: true,
+      historyTimeoutMs: isWarmup ? 12_000 : 15_000,
     });
-    const historyAttempted = historyInitialTried.has(previewCacheKey);
+    const historyAttempted = historyInitialTried.has(previewCacheKey) || (isWarmup && upstream.ok);
     const historyPlateaued = Date.now() < (historyPlateauUntil.get(previewCacheKey) ?? 0);
     if (!upstream.ok) {
       res.json({

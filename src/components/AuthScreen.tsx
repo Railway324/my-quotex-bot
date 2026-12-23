@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowRight, Eye, EyeOff, Lock, Mail, ShieldCheck, User as UserIcon } from 'lucide-react';
 import {
   formatAuthError,
@@ -6,12 +6,14 @@ import {
   signInWithEmail,
   signUpWithEmail,
 } from '../services/firebaseClient';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface AuthScreenProps {
   onAuthenticated: () => void;
+  initialError?: string | null;
 }
 
-export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
+export function AuthScreen({ onAuthenticated, initialError = null }: AuthScreenProps) {
   const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -19,8 +21,14 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialError);
   const [info, setInfo] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialError) {
+      setError(initialError);
+    }
+  }, [initialError]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -50,7 +58,14 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     setBusy(true);
     try {
       if (mode === 'signup') {
-        await signUpWithEmail(name, email, password);
+        const res = await signUpWithEmail(name, email, password);
+        if (res.pendingApproval) {
+          setMode('login');
+          setPassword('');
+          setConfirmPassword('');
+          setInfo(res.message);
+          return;
+        }
       } else {
         await signInWithEmail(email, password);
       }
@@ -265,9 +280,17 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             </button>
           </form>
 
+          <div className="pt-1">
+            <PWAInstallButton />
+          </div>
+
           <div className="pt-3 border-t border-slate-800/80 flex items-center justify-center gap-1.5 text-xs text-slate-400">
             <ShieldCheck className="w-3.5 h-3.5 text-[#16C784] shrink-0" />
-            <span>Your signals and Win/Loss stats sync securely to your Firebase account.</span>
+            <span>
+              {mode === 'signup'
+                ? 'New accounts stay Pending until admin sets status to Active.'
+                : 'Your signals and Win/Loss stats sync securely to your Firebase account.'}
+            </span>
           </div>
         </div>
       </div>

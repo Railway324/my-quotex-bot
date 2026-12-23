@@ -5,7 +5,7 @@ import type {
   OtcMarketConditionReport,
   OtcMultiTimeframeReport,
   OtcStrategyId,
-} from './types';
+} from './types.ts';
 
 export function detectOtcMarketCondition(
   analyzedCandles: AnalyzedOtcCandle[],

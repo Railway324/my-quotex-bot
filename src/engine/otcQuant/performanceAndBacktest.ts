@@ -1,8 +1,8 @@
-import { analyzeOtcCandles, type SimpleBar } from './candleAnalyzer';
-import { detectOtcMarketCondition } from './marketCondition';
-import { analyzeMultiTimeframe } from './multiTimeframe';
-import { runAllFiveOtcStrategies } from './strategies';
-import { validateOtcStrategies } from './validator';
+import { analyzeOtcCandles, type SimpleBar } from './candleAnalyzer.ts';
+import { detectOtcMarketCondition } from './marketCondition.ts';
+import { analyzeMultiTimeframe } from './multiTimeframe.ts';
+import { runAllFiveOtcStrategies } from './strategies.ts';
+import { validateOtcStrategies } from './validator.ts';
 import type {
   OtcBacktestReport,
   OtcBacktestStrategyReport,
@@ -10,7 +10,7 @@ import type {
   OtcPairPerformanceRecord,
   OtcStrategyId,
   OtcStrategyPerfStats,
-} from './types';
+} from './types.ts';
 
 export const MIN_BACKTEST_SETUPS = 200;
 

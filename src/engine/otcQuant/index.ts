@@ -1,23 +1,23 @@
-import type { PyQuotexNormalizedCandle } from '../pyquotex';
+import type { PyQuotexNormalizedCandle } from '../pyquotex.ts';
 import {
   analyzeOtcCandles,
   isOtcQuantSymbol,
   validateOtcCandleSeries,
   type SimpleBar,
-} from './candleAnalyzer';
-import { detectOtcMarketCondition } from './marketCondition';
-import { analyzeMultiTimeframe } from './multiTimeframe';
-import { runAllFiveOtcStrategies } from './strategies';
-import { validateOtcStrategies } from './validator';
-import type { OtcQuantAnalysisSnapshot, OtcTimeframeKey } from './types';
+} from './candleAnalyzer.ts';
+import { detectOtcMarketCondition } from './marketCondition.ts';
+import { analyzeMultiTimeframe } from './multiTimeframe.ts';
+import { runAllFiveOtcStrategies } from './strategies.ts';
+import { validateOtcStrategies } from './validator.ts';
+import type { OtcQuantAnalysisSnapshot, OtcTimeframeKey } from './types.ts';
 
-export * from './types';
-export * from './candleAnalyzer';
-export * from './multiTimeframe';
-export * from './marketCondition';
-export * from './strategies';
-export * from './validator';
-export * from './performanceAndBacktest';
+export * from './types.ts';
+export * from './candleAnalyzer.ts';
+export * from './multiTimeframe.ts';
+export * from './marketCondition.ts';
+export * from './strategies.ts';
+export * from './validator.ts';
+export * from './performanceAndBacktest.ts';
 
 /**
  * Full single-pair OTC Quantitative Analysis pipeline.

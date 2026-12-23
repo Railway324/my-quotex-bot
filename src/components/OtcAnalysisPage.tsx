@@ -927,7 +927,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       const pendingTargets = targets.filter((sym) => {
         if (sym === focusedSymbolRef.current) return false;
         const cached = clientCandleCacheRef.current.get(`${sym}:${period}`);
-        return !cached || cached.candles.length < 140 || now - cached.fetchedAtMs > 25_000;
+        return !cached || cached.candles.length < 300 || now - cached.fetchedAtMs > 25_000;
       });
       if (pendingTargets.length === 0) return;
 
@@ -938,12 +938,12 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           const inferredType: PyQuotexMarketType = sym.endsWith('_otc') ? 'OTC' : 'REAL';
           const cacheKey = `${sym}:${period}`;
           const existing = clientCandleCacheRef.current.get(cacheKey);
-          const needsDeep = !existing || existing.candles.length < 140;
+          const needsDeep = !existing || existing.candles.length < 300;
           try {
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 11000);
+            const timer = setTimeout(() => controller.abort(), 16000);
             const res = await fetch(
-              `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=140&fast=1${
+              `/api/pyquotex/candles?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=${period}&limit=300&fast=1${
                 needsDeep ? '&backfill=1' : ''
               }`,
               { cache: 'no-store', signal: controller.signal }

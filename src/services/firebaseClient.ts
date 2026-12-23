@@ -122,14 +122,54 @@ export interface SavedOtcSignal {
   settledAtMs: number | null;
 }
 
+export type AccountStatus = 'Pending' | 'Active';
+
+export const ADMIN_EMAIL = 'rmd474915@gmail.com';
+export const ADMIN_EMAILS: readonly string[] = ['rmd474915@gmail.com', 'nmr47107@gmail.com'];
+export const PENDING_APPROVAL_MESSAGE = 'Wait for admin login.';
+
 export interface AccountProfile {
   uid: string;
   name: string;
   email: string;
+  status?: AccountStatus | string;
+  role?: 'ADMIN' | 'USER';
   createdAtMs: number;
 }
 
+export function isAdminEmail(email: string | null | undefined): boolean {
+  const normalized = (email ?? '').trim().toLowerCase();
+  return ADMIN_EMAILS.includes(normalized);
+}
+
+export function isAccountStatusActive(
+  email: string | null | undefined,
+  profileData: Record<string, unknown> | null | undefined
+): boolean {
+  if (isAdminEmail(email)) return true;
+  if (!profileData || typeof profileData !== 'object') return false;
+  const raw = String(profileData.status ?? '').trim().toLowerCase();
+  return raw === 'active' || raw === 'approved';
+}
+
+let pendingAuthFlowGuard = false;
+const activeAuthListeners = new Set<(user: User | null) => void>();
+
+async function verifyUserApprovalInFirestore(user: User): Promise<boolean> {
+  if (isAdminEmail(user.email)) return true;
+  try {
+    const snap = await getDoc(doc(db, 'users', user.uid));
+    if (!snap.exists()) return false;
+    return isAccountStatusActive(user.email, snap.data() as Record<string, unknown>);
+  } catch {
+    return false;
+  }
+}
+
 export function formatAuthError(err: unknown): string {
+  if (err instanceof Error && err.message === PENDING_APPROVAL_MESSAGE) {
+    return PENDING_APPROVAL_MESSAGE;
+  }
   const code =
     err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
   switch (code) {
@@ -154,34 +194,74 @@ export function formatAuthError(err: unknown): string {
   }
 }
 
+export interface SignUpResult {
+  user: User;
+  pendingApproval: boolean;
+  message: string;
+}
+
 export async function signUpWithEmail(
   name: string,
   email: string,
   password: string
-): Promise<User> {
+): Promise<SignUpResult> {
   const cleanName = name.trim();
   const cleanEmail = email.trim();
-  const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
-  if (cleanName) {
-    await updateProfile(cred.user, { displayName: cleanName });
-  }
-  const profile: AccountProfile = {
-    uid: cred.user.uid,
-    name: cleanName || cleanEmail.split('@')[0] || 'Trader',
-    email: cleanEmail,
-    createdAtMs: Date.now(),
-  };
+  const adminAccount = isAdminEmail(cleanEmail);
+  pendingAuthFlowGuard = true;
   try {
-    await setDoc(doc(db, 'users', cred.user.uid), profile, { merge: true });
-  } catch {
-    // Profile doc write can fail if Firestore rules are locked; auth still succeeded
+    const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+    if (cleanName) {
+      await updateProfile(cred.user, { displayName: cleanName });
+    }
+    const profile: AccountProfile = {
+      uid: cred.user.uid,
+      name: cleanName || cleanEmail.split('@')[0] || 'Trader',
+      email: cleanEmail,
+      status: adminAccount ? 'Active' : 'Pending',
+      role: adminAccount ? 'ADMIN' : 'USER',
+      createdAtMs: Date.now(),
+    };
+    try {
+      await setDoc(doc(db, 'users', cred.user.uid), profile, { merge: true });
+    } catch {
+      // If Firestore rules block the initial write, non-admin remains Pending and cannot sign in
+    }
+    if (!adminAccount) {
+      await signOut(auth).catch(() => undefined);
+      activeAuthListeners.forEach((cb) => cb(null));
+      return {
+        user: cred.user,
+        pendingApproval: true,
+        message: 'Account created and set to Pending. Wait for admin login.',
+      };
+    }
+    activeAuthListeners.forEach((cb) => cb(cred.user));
+    return {
+      user: cred.user,
+      pendingApproval: false,
+      message: 'Account created.',
+    };
+  } finally {
+    pendingAuthFlowGuard = false;
   }
-  return cred.user;
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {
-  const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-  return cred.user;
+  pendingAuthFlowGuard = true;
+  try {
+    const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+    const approved = await verifyUserApprovalInFirestore(cred.user);
+    if (!approved) {
+      await signOut(auth).catch(() => undefined);
+      activeAuthListeners.forEach((cb) => cb(null));
+      throw new Error(PENDING_APPROVAL_MESSAGE);
+    }
+    activeAuthListeners.forEach((cb) => cb(cred.user));
+    return cred.user;
+  } finally {
+    pendingAuthFlowGuard = false;
+  }
 }
 
 export async function sendPasswordReset(email: string): Promise<void> {
@@ -192,8 +272,36 @@ export async function signOutUser(): Promise<void> {
   await signOut(auth);
 }
 
-export function subscribeAuth(callback: (user: User | null) => void): () => void {
-  return onAuthStateChanged(auth, callback);
+export function subscribeAuth(
+  callback: (user: User | null) => void,
+  onPendingBlocked?: (message: string) => void
+): () => void {
+  activeAuthListeners.add(callback);
+  const unsub = onAuthStateChanged(auth, (fbUser) => {
+    if (pendingAuthFlowGuard) return;
+    if (!fbUser) {
+      callback(null);
+      return;
+    }
+    if (isAdminEmail(fbUser.email)) {
+      callback(fbUser);
+      return;
+    }
+    void verifyUserApprovalInFirestore(fbUser).then(async (approved) => {
+      if (pendingAuthFlowGuard) return;
+      if (approved) {
+        callback(fbUser);
+      } else {
+        await signOut(auth).catch(() => undefined);
+        onPendingBlocked?.(PENDING_APPROVAL_MESSAGE);
+        callback(null);
+      }
+    });
+  });
+  return () => {
+    activeAuthListeners.delete(callback);
+    unsub();
+  };
 }
 
 function localCacheKey(uid: string): string {
