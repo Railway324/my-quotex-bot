@@ -599,7 +599,10 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }
     > => {
       let needsBackfillAfterRelease = false;
-      const acquired = await acquireCandleSlot(highPriority, MAX_QUEUE_WAIT_MS);
+      if (!forceFresh || highPriority) {
+        lastForegroundFetchAtMs = Date.now();
+      }
+      const acquired = await acquireCandleSlot(highPriority, preferFastWarmup ? 14_000 : MAX_QUEUE_WAIT_MS);
       if (!acquired) {
         const curCached = historyCache.get(cacheKey);
         if (!forceFresh && curCached && curCached.candles.length > 0) {
@@ -631,10 +634,9 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         let upstream: { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string };
         const histTimeout = options?.historyTimeoutMs ?? HISTORY_TIMEOUT_MS;
         let ranDeepHistory = false;
-        if (preferFastWarmup && !forceFresh && !fast && !alreadyProbed && isShortHistory) {
-          // Fast warm-up path (warmup=1 ONLY): fetch /candles?limit=150 quickly without falsely marking deep history as tried.
-          // Escalate immediately to /candles/history if the fast call returned cleanly with < 10 bars in < 4.5s.
-          const fastStartedAt = Date.now();
+        if (preferFastWarmup && !forceFresh && !fast && isShortHistory) {
+          // Fast warm-up path (warmup=1 ONLY): strictly ONE fast /candles?limit=180 call (no stacked second timeout!).
+          // Background backfill smoothly runs deep /candles/history right after warm-up finishes.
           upstream = await proxyJson(
             `/api/pyquotex/candles?${new URLSearchParams({
               symbol,
@@ -643,31 +645,10 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
               limit: String(Math.min(targetForPeriod, TARGET_CHART_CANDLES)),
             }).toString()}`,
             undefined,
-            REQUEST_TIMEOUT_MS
+            8_000
           );
-          const fastElapsedMs = Date.now() - fastStartedAt;
           if (!upstream.ok && upstream.error.toLowerCase().includes('timed out')) {
             upstreamTimedOut = true;
-          }
-          const fastArr = upstream.ok && Array.isArray(upstream.data.candles) ? upstream.data.candles : [];
-          if (upstream.ok && fastArr.length < 10 && fastElapsedMs < 4_500) {
-            ranDeepHistory = true;
-            historyInitialTried.add(cacheKey);
-            const histFallback = await proxyJson(
-              `/api/pyquotex/candles/history?${new URLSearchParams({
-                symbol,
-                marketType,
-                period: String(period),
-                limit: String(Math.min(Math.max(targetForCall, targetForPeriod) + 20, MAX_CACHED_CANDLES)),
-              }).toString()}`,
-              undefined,
-              Math.min(histTimeout, 12_000)
-            );
-            if (histFallback.ok) {
-              upstream = histFallback;
-            } else if (histFallback.error.toLowerCase().includes('timed out')) {
-              upstreamTimedOut = true;
-            }
           }
         } else {
           const useDeepHistoryRoute =
@@ -762,8 +743,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
           limit: MAX_CACHED_CANDLES,
         });
 
-        // If tip route succeeded cleanly on an unprobed short cache (<10 bars), recover immediately via deep history
-        if (!forceFresh && !fast && !ranDeepHistory && !alreadyProbed && merged.length < 10 && targetForCall >= 60) {
+        // If tip route succeeded cleanly on an unprobed short cache (<10 bars), recover immediately via deep history (never stack during warmup=1)
+        if (!preferFastWarmup && !forceFresh && !fast && !ranDeepHistory && !alreadyProbed && merged.length < 10 && targetForCall >= 60) {
           historyInitialTried.add(cacheKey);
           const recoveryQs = new URLSearchParams({
             symbol,
@@ -835,12 +816,15 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       } finally {
         if (upstreamTimedOut) {
           // Brief pause before releasing single-flight slot so remote Python's _candle_lock drains cleanly
-          await new Promise((r) => setTimeout(r, 1_500));
+          await new Promise((r) => setTimeout(r, preferFastWarmup ? 500 : 1_200));
         }
         releaseCandleSlot();
         inFlightMerged.delete(inFlightKey);
-        if (needsBackfillAfterRelease) {
+        if (needsBackfillAfterRelease && !preferFastWarmup) {
           scheduleBackgroundBackfill(symbol, marketType, period, highPriority);
+        } else if (needsBackfillAfterRelease && preferFastWarmup) {
+          // Queue gently behind active warm-up (quiet gate keeps slot clear until warm-up finishes)
+          scheduleBackgroundBackfill(symbol, marketType, period, false);
         } else if (backfillQueue.length > 0) {
           pumpBackfillQueue(250);
         }

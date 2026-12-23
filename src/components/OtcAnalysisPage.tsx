@@ -563,7 +563,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
       try {
         const previewCtrl = new AbortController();
-        const previewTimer = setTimeout(() => previewCtrl.abort(), isWarmup ? 32_000 : 30_000);
+        const previewTimer = setTimeout(() => previewCtrl.abort(), isWarmup ? 18_000 : 28_000);
         const previewRes = await fetch(
           `/api/pyquotex/analyze-preview?symbol=${encodeURIComponent(sym)}&marketType=${inferredType}&period=60&minConfidence=64&payout=${encodeURIComponent(String(payout))}${isWarmup ? '&warmup=1' : ''}`,
           { cache: 'no-store', signal: previewCtrl.signal }
@@ -1999,11 +1999,19 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
               );
               if (curPartition.allWarmed || aiRunTokenRef.current !== token) break;
               if (pass === 2) {
-                await sleep(1500);
+                await sleep(1000);
               }
               let wCursor = 0;
-              const passList = curPartition.coldSymbols;
-              const warmWorkerCount = Math.min(MAX_PARALLEL_SCANS, Math.max(1, passList.length));
+              // On Pass 2, only retry truly empty/failed pairs (<6 bars), capped at 6 so flaky broker feeds cannot stall warm-up
+              const passList =
+                pass === 1
+                  ? curPartition.coldSymbols
+                  : curPartition.coldSymbols
+                      .filter((sym) => (warmedCandleCountRef.current[sym] ?? 0) < 6)
+                      .slice(0, 6);
+              if (passList.length === 0) break;
+              // Remote Python holds one single-flight lock; 1 sequential warm-up worker avoids duplicate queue timeouts
+              const warmWorkerCount = 1;
               await Promise.allSettled(
                 Array.from({ length: warmWorkerCount }, async () => {
                   while (
