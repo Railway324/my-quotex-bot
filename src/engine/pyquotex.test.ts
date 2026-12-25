@@ -4,8 +4,10 @@ import {
   PYQUOTEX_TIMEFRAMES,
   aggregateCandlesToTimeframe,
   buildMultiTimeframeFromValidated,
+  computeInstantMtfFromCandles,
   getDefaultPyQuotexMarketLists,
   getTargetCandlesForPeriod,
+  mergePreferFresherMtfStatus,
   normalizePyQuotexCandles,
   selectBestMtfCandles,
   toEngineCandlesFromPyQuotex,
@@ -418,4 +420,43 @@ test('all 6 timeframes (1m, 5m, 15m, 30m, 1h, 4h) contribute to strategy scoring
   assert.equal(sig.mtfTrends?.['4h'], 'BULLISH');
   assert.ok(sig.analysisSummaryBn && sig.analysisSummaryBn.includes('6টি টাইমফ্রেমে'));
 });
+
+test('computeInstantMtfFromCandles populates all 6 MTF timeframes immediately from 1m chart candles', () => {
+  const raw = makeRawCandles(180, 60, ALIGNED_BASE - 179 * 60);
+  const nowSec = ALIGNED_BASE + 30;
+  const norm = normalizePyQuotexCandles(raw, 60, { nowSec });
+  const instant = computeInstantMtfFromCandles(norm, 60, nowSec * 1000, nowSec);
+
+  assert.equal(instant.length, 6);
+  const m1 = instant.find((tf) => tf.key === 'm1');
+  const m5 = instant.find((tf) => tf.key === 'm5');
+  const m15 = instant.find((tf) => tf.key === 'm15');
+  assert.equal(m1?.source, 'PYQUOTEX_LIVE');
+  assert.equal(m1?.candleCount, 180);
+  assert.equal(m1?.sufficientForTrend, true);
+  assert.equal(m5?.source, 'RESAMPLED_1M');
+  assert.ok((m5?.candleCount ?? 0) >= 35);
+  assert.equal(m5?.sufficientForTrend, true);
+  assert.equal(m15?.source, 'RESAMPLED_1M');
+  assert.ok((m15?.candleCount ?? 0) >= 12);
+});
+
+test('mergePreferFresherMtfStatus prefers PYQUOTEX_LIVE over RESAMPLED_1M and preserves fuller depth', () => {
+  const raw = makeRawCandles(180, 60, ALIGNED_BASE - 179 * 60);
+  const nowSec = ALIGNED_BASE + 30;
+  const norm = normalizePyQuotexCandles(raw, 60, { nowSec });
+  const resampled = computeInstantMtfFromCandles(norm, 60, nowSec * 1000, nowSec);
+  const withLive5m = resampled.map((tf) =>
+    tf.key === 'm5'
+      ? { ...tf, candleCount: 120, source: 'PYQUOTEX_LIVE' as const, updatedAtMs: nowSec * 1000 + 1000 }
+      : tf
+  );
+
+  const merged = mergePreferFresherMtfStatus(resampled, withLive5m);
+  assert.ok(merged && merged.length === 6);
+  const m5 = merged.find((tf) => tf.key === 'm5');
+  assert.equal(m5?.source, 'PYQUOTEX_LIVE');
+  assert.equal(m5?.candleCount, 120);
+});
+
 

@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  computeInstantMtfFromCandles,
   formatUtc6,
+  mergePreferFresherMtfStatus,
   type MtfTimeframeStatus,
   type PyQuotexMarketItem,
   type PyQuotexMarketType,
@@ -149,6 +151,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     typeof initialPrefs?.mtgEnabled === 'boolean' ? initialPrefs.mtgEnabled : true
   );
   const [scanResults, setScanResults] = useState<Record<string, MarketScanCandidate>>({});
+  const [mtfBySymbol, setMtfBySymbol] = useState<Record<string, MtfTimeframeStatus[]>>({});
   const [scanNote, setScanNote] = useState<string>(
     'Tap Start Ai auto Signal to scan all ≥84% payout markets.'
   );
@@ -159,10 +162,22 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
   const sessionStartRef = useRef<number | null>(null);
   const lastBlockIdRef = useRef<number>(-1);
   const scanResultsRef = useRef<Record<string, MarketScanCandidate>>({});
+  const mtfBySymbolRef = useRef<Record<string, MtfTimeframeStatus[]>>({});
   const scanTimestampBySymbolRef = useRef<Map<string, number>>(new Map());
   const warmedCandleCountRef = useRef<Record<string, number | undefined>>({});
   const warmupSettledSetRef = useRef<Set<string>>(new Set());
   const warmupProgressRef = useRef<{ ready: number; total: number } | null>(null);
+
+  const updateMtfForSymbol = useCallback((sym: string, incoming?: MtfTimeframeStatus[]) => {
+    if (!sym || !Array.isArray(incoming) || incoming.length === 0) return;
+    setMtfBySymbol((prev) => {
+      const merged = mergePreferFresherMtfStatus(incoming, prev[sym]);
+      if (!merged) return prev;
+      const next = { ...prev, [sym]: merged };
+      mtfBySymbolRef.current = next;
+      return next;
+    });
+  }, []);
   const signalsRef = useRef<SavedOtcSignal[]>([]);
   const selectedSymbolsRef = useRef<string[]>([]);
   const focusedSymbolRef = useRef<string>('');
@@ -562,6 +577,9 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           { cache: 'no-store', signal: previewCtrl.signal }
         ).finally(() => clearTimeout(previewTimer));
         const data = (await previewRes.json().catch(() => null)) as PreviewResponse | null;
+        if (Array.isArray(data?.mtfStatus) && data.mtfStatus.length > 0) {
+          updateMtfForSymbol(sym, data.mtfStatus);
+        }
         if (typeof data?.candleCount === 'number' && data.candleCount > 0) {
           warmedCandleCountRef.current[sym] = Math.max(
             warmedCandleCountRef.current[sym] ?? 0,
@@ -858,13 +876,17 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         return { cand: null, candleCount: warmedCandleCountRef.current[sym] ?? 0, error: 'Network hiccup' };
       }
     },
-    []
+    [updateMtfForSymbol]
   );
 
-  // Real live prices & candle directions ONLY for user-selected markets
+  // Real live prices & candle directions ONLY for user-selected markets (focused market first)
   const refreshLiveSnapshots = useCallback(async () => {
     if (bgSnapshotInFlightRef.current || aiRunningRef.current) return;
-    const targets = selectedSymbolsRef.current.slice(0, 8);
+    const focused = focusedSymbolRef.current;
+    const ordered = focused
+      ? [focused, ...selectedSymbolsRef.current.filter((s) => s !== focused)]
+      : selectedSymbolsRef.current;
+    const targets = ordered.slice(0, 8);
     if (targets.length === 0) return;
 
     bgSnapshotInFlightRef.current = true;
@@ -874,7 +896,17 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         if (aiRunningRef.current) break;
         const res = await scanSingleMarket(cur);
         if (aiRunningRef.current) break;
-        if (res.cand) updates[cur] = res.cand;
+        if (res.cand) {
+          updates[cur] = res.cand;
+          // Push focused market's live result right away without waiting for all 8
+          if (cur === focusedSymbolRef.current) {
+            setScanResults((prev) => {
+              const next = { ...prev, [cur]: res.cand! };
+              scanResultsRef.current = next;
+              return next;
+            });
+          }
+        }
       }
       if (Object.keys(updates).length > 0) {
         setScanResults((prev) => {
@@ -1009,9 +1041,13 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
           candles?: PyQuotexNormalizedCandle[];
           structure?: MarketStructureAnalysis;
           currentPrice?: number | null;
+          mtfStatus?: MtfTimeframeStatus[];
           error?: string;
         };
         if (activeChartKeyRef.current !== chartKey) return;
+        if (Array.isArray(data.mtfStatus) && data.mtfStatus.length > 0) {
+          updateMtfForSymbol(focusedSymbol, data.mtfStatus);
+        }
         const incomingCandles = Array.isArray(data.candles) ? data.candles : [];
         if (!res.ok || incomingCandles.length === 0) {
           if (!silent && !hasCached) {
@@ -1061,7 +1097,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
         if (!silent) setChartLoading(false);
       }
     },
-    [focusedSymbol, period]
+    [focusedSymbol, period, updateMtfForSymbol]
   );
 
   useEffect(() => {
@@ -1094,10 +1130,28 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
       setCandles([]);
     }
 
-    void loadFocusedCandles(Boolean(cached));
-    const pollMs = !cached || cached.candles.length < 280 ? 3_500 : 10_000;
-    const id = setInterval(() => void loadFocusedCandles(true), pollMs);
-    return () => clearInterval(id);
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNextPoll = () => {
+      if (cancelled) return;
+      const latestCached = clientCandleCacheRef.current.get(chartKey);
+      const liveMtfCount = (mtfBySymbolRef.current[focusedSymbol] ?? []).filter(
+        (tf) => tf.source === 'PYQUOTEX_LIVE'
+      ).length;
+      const delay = !latestCached || latestCached.candles.length < 180 || liveMtfCount < 5 ? 3_500 : 10_000;
+      pollTimer = setTimeout(async () => {
+        await loadFocusedCandles(true);
+        scheduleNextPoll();
+      }, delay);
+    };
+
+    void loadFocusedCandles(Boolean(cached)).then(() => {
+      scheduleNextPoll();
+    });
+    return () => {
+      cancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
+    };
   }, [focusedSymbol, period, loadFocusedCandles]);
 
   // Apply real live 1s tick cleanly & keep session chart cache fresh
@@ -2288,6 +2342,19 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
 
   const copy = useMemo(() => getAppCopy(language), [language]);
 
+  const focusedMtfStatus = useMemo(() => {
+    if (!focusedSymbol) return undefined;
+    const merged = mergePreferFresherMtfStatus(
+      mtfBySymbol[focusedSymbol],
+      scanResults[focusedSymbol]?.mtfStatus
+    );
+    if (merged && merged.length > 0) return merged;
+    if (candles.length > 0) {
+      return computeInstantMtfFromCandles(candles, period);
+    }
+    return undefined;
+  }, [focusedSymbol, mtfBySymbol, scanResults, candles, period]);
+
   const sharedCtx: SharedViewContext = {
     user,
     copy,
@@ -2324,6 +2391,7 @@ export function OtcAnalysisPage({ user, isVisible = true, onOpenConsole }: OtcAn
     mtgEnabled,
     onToggleMtg: () => setMtgEnabled((v) => !v),
     scanResults,
+    focusedMtfStatus,
     scanNote,
     clockWindow,
     aiKnowledge,

@@ -1,5 +1,6 @@
 import { APPROVED_QX_CATALOGUE } from './qxCatalog.ts';
 import { BIQUOTE_PRIORITY_FOREX_SYMBOLS } from './biquote.ts';
+import { determineTrend } from './indicators.ts';
 import type { MultiTimeframeCandles } from './strategies.ts';
 import type { Candle, MarketCategory, QxSymbolInfo, Timeframe } from './types.ts';
 
@@ -598,6 +599,109 @@ export function buildMultiTimeframeFromValidated(
     h1: extras?.h1 ?? [],
     h4: extras?.h4 ?? [],
   };
+}
+
+/**
+ * Computes instantaneous MTF statuses directly from already-loaded chart candles
+ * so the UI never waits blankly on multi-market scan loops.
+ */
+export function computeInstantMtfFromCandles(
+  candles: Candle[],
+  basePeriodSec = 60,
+  updatedAtMs = Date.now(),
+  nowSec = Math.floor(updatedAtMs / 1000)
+): MtfTimeframeStatus[] {
+  if (!Array.isArray(candles) || candles.length === 0) return [];
+  const baseCandles: Candle[] = candles.map((c) => ({
+    time: c.time,
+    open: c.open,
+    high: c.high,
+    low: c.low,
+    close: c.close,
+    complete: c.complete,
+  }));
+
+  return MTF_TIMEFRAME_SPECS.map((spec) => {
+    if (spec.period === basePeriodSec) {
+      return {
+        key: spec.key,
+        period: spec.period,
+        label: spec.label,
+        candleCount: baseCandles.length,
+        targetCandles: spec.targetCandles,
+        source: 'PYQUOTEX_LIVE',
+        trend: baseCandles.length >= 10 ? determineTrend(baseCandles) : 'RANGING',
+        sufficientForTrend: baseCandles.length >= 10,
+        updatedAtMs,
+      };
+    }
+    if (basePeriodSec === 60 && spec.period > 60) {
+      const resampled = aggregateCandlesToTimeframe(baseCandles, spec.period, nowSec);
+      return {
+        key: spec.key,
+        period: spec.period,
+        label: spec.label,
+        candleCount: resampled.length,
+        targetCandles: spec.targetCandles,
+        source: resampled.length > 0 ? 'RESAMPLED_1M' : 'WARMING',
+        trend: resampled.length >= 10 ? determineTrend(resampled) : 'RANGING',
+        sufficientForTrend: resampled.length >= 10,
+        updatedAtMs: resampled.length > 0 ? updatedAtMs : null,
+      };
+    }
+    return {
+      key: spec.key,
+      period: spec.period,
+      label: spec.label,
+      candleCount: 0,
+      targetCandles: spec.targetCandles,
+      source: 'WARMING',
+      trend: 'RANGING',
+      sufficientForTrend: false,
+      updatedAtMs: null,
+    };
+  });
+}
+
+const MTF_SOURCE_RANK: Record<MtfTimeframeSource, number> = {
+  PYQUOTEX_LIVE: 3,
+  RESAMPLED_1M: 2,
+  WARMING: 1,
+};
+
+/**
+ * Merges two MTF status arrays for the same symbol, keeping per-timeframe
+ * the richer/fresher dataset (PYQUOTEX_LIVE > RESAMPLED_1M > WARMING).
+ */
+export function mergePreferFresherMtfStatus(
+  primary?: MtfTimeframeStatus[],
+  secondary?: MtfTimeframeStatus[]
+): MtfTimeframeStatus[] | undefined {
+  const hasPrimary = Array.isArray(primary) && primary.length > 0;
+  const hasSecondary = Array.isArray(secondary) && secondary.length > 0;
+  if (!hasPrimary && !hasSecondary) return undefined;
+  if (!hasPrimary) return secondary;
+  if (!hasSecondary) return primary;
+
+  const byKeyPrimary = new Map(primary.map((s) => [s.key, s]));
+  const byKeySecondary = new Map(secondary.map((s) => [s.key, s]));
+
+  return MTF_TIMEFRAME_SPECS.map((spec) => {
+    const a = byKeyPrimary.get(spec.key);
+    const b = byKeySecondary.get(spec.key);
+    if (!a) return b!;
+    if (!b) return a;
+    const rankA = MTF_SOURCE_RANK[a.source];
+    const rankB = MTF_SOURCE_RANK[b.source];
+    if (rankA !== rankB) return rankA > rankB ? a : b;
+    if (a.candleCount !== b.candleCount) {
+      if (a.candleCount >= 10 && b.candleCount >= 10) {
+        return (a.updatedAtMs ?? 0) >= (b.updatedAtMs ?? 0) ? a : b;
+      }
+      return a.candleCount > b.candleCount ? a : b;
+    }
+    return (a.updatedAtMs ?? 0) >= (b.updatedAtMs ?? 0) ? a : b;
+  });
 }
 
 export function toPyQuotexSymbolInfo(

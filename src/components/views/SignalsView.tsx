@@ -274,8 +274,26 @@ export function SignalsView({ ctx, isVisible }: { ctx: SharedViewContext; isVisi
         />
 
         {(() => {
-          const mtfList = focusedSymbol ? scanResults[focusedSymbol]?.mtfStatus : undefined;
-          if (!mtfList || mtfList.length === 0) return null;
+          const mtfList =
+            ctx.focusedMtfStatus && ctx.focusedMtfStatus.length > 0
+              ? ctx.focusedMtfStatus
+              : focusedSymbol
+              ? scanResults[focusedSymbol]?.mtfStatus
+              : undefined;
+          if (!mtfList || mtfList.length === 0) {
+            if (!focusedSymbol || !chartLoading) return null;
+            return (
+              <div
+                data-testid="mtf-status-strip"
+                className="mt-2.5 flex items-center gap-2 border-t border-slate-800/70 pt-2.5 text-[11px] font-mono text-slate-400"
+              >
+                <span className="font-sans font-semibold tracking-wide text-slate-400">MTF</span>
+                <span className="text-slate-500">
+                  {ctx.language === 'bn' ? 'টাইমফ্রেম লোড হচ্ছে…' : 'Loading timeframes…'}
+                </span>
+              </div>
+            );
+          }
           return (
             <div
               data-testid="mtf-status-strip"

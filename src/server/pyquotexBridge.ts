@@ -186,12 +186,14 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
   const historyInitialTried = new Set<string>();
   const historyPlateauUntil = new Map<string, number>();
   let lastForegroundFetchAtMs = 0;
+  let lastWarmupAtMs = 0;
   const backfillQueue: Array<{
     symbol: string;
     marketType: PyQuotexMarketType;
     period: number;
     cacheKey: string;
     refreshOnly?: boolean;
+    priority?: boolean;
   }> = [];
   let backfillTimer: ReturnType<typeof setTimeout> | null = null;
   const shortHistoryRetryAfter = new Map<string, number>();
@@ -297,7 +299,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         backfillInFlightKeys.size > 0 ||
         activeCandleFetches > 0 ||
         candleWaitQueue.length > 0 ||
-        Date.now() - lastForegroundFetchAtMs < 4_500
+        Date.now() - lastForegroundFetchAtMs < 1_800 ||
+        Date.now() - lastWarmupAtMs < 4_500
       ) {
         if (backfillQueue.length > 0) pumpBackfillQueue(1_000);
         return;
@@ -310,12 +313,17 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       }
       const nowMs = Date.now();
       let pickedIdx = -1;
-      // Always pick 1m backfill ahead of higher-timeframe warm-up so live chart history stays first priority.
-      const passOrder: Array<(period: number) => boolean> = [(p) => p === 60, (p) => p > 60];
+      // Always service active focused chart items (1m & HTF) ahead of background warm-ups so focused MTF loads fast.
+      const passOrder: Array<(item: (typeof backfillQueue)[number]) => boolean> = [
+        (item) => Boolean(item.priority && item.period === 60),
+        (item) => Boolean(item.priority && item.period > 60),
+        (item) => !item.priority && item.period === 60,
+        (item) => !item.priority && item.period > 60,
+      ];
       for (const matchesTier of passOrder) {
         for (let i = 0; i < backfillQueue.length; i += 1) {
           const item = backfillQueue[i];
-          if (!matchesTier(item.period)) continue;
+          if (!matchesTier(item)) continue;
           const cached = historyCache.get(item.cacheKey);
           const targetForItem = getTargetCandlesForPeriod(item.period);
           const spec = getMtfSpecByPeriod(item.period);
@@ -369,12 +377,13 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     const existingIdx = backfillQueue.findIndex((item) => item.cacheKey === cacheKey);
     if (existingIdx !== -1) {
       if (refreshOnly) backfillQueue[existingIdx].refreshOnly = true;
+      if (front) backfillQueue[existingIdx].priority = true;
       if (front && existingIdx > 0) {
         const [item] = backfillQueue.splice(existingIdx, 1);
         backfillQueue.unshift(item);
       }
     } else {
-      const entry = { symbol, marketType, period, cacheKey, refreshOnly };
+      const entry = { symbol, marketType, period, cacheKey, refreshOnly, priority: front };
       if (front) backfillQueue.unshift(entry);
       else backfillQueue.push(entry);
     }
@@ -384,22 +393,26 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
   function enqueueHtfWarmup(
     symbol: string,
     marketType: PyQuotexMarketType,
-    basePeriod: number
+    basePeriod: number,
+    highPriority = false
   ): void {
-    // Only warm higher timeframes (5m/15m) once 1m history is healthy and the queue isn't busy,
-    // so 25+ market Auto-Scans never starve 1m candle history with 100+ background HTF jobs.
+    // High-priority focused chart warms all HTF timeframes at the front of the queue immediately;
+    // background Auto-Scans only warm 5m/15m once 1m history is healthy and queue isn't busy.
     const m1Cache = historyCache.get(`${symbol}:${marketType}:60`);
-    if (!m1Cache || m1Cache.candles.length < 120) return;
-    if (backfillQueue.length >= 12) return;
+    const minM1Bars = highPriority ? 10 : 120;
+    if (!m1Cache || m1Cache.candles.length < minM1Bars) return;
+    if (!highPriority && backfillQueue.length >= 12) return;
     const nowMs = Date.now();
-    for (const spec of HTF_TIMEFRAME_SPECS) {
-      if (spec.period === basePeriod || spec.period > 900) continue;
+    const specsOrder = highPriority ? [...HTF_TIMEFRAME_SPECS].reverse() : HTF_TIMEFRAME_SPECS;
+    for (const spec of specsOrder) {
+      if (spec.period === basePeriod) continue;
+      if (!highPriority && spec.period > 900) continue;
       const cacheKey = `${symbol}:${marketType}:${spec.period}`;
       const cached = historyCache.get(cacheKey);
       if (!cached || cached.candles.length < spec.targetCandles) {
-        scheduleBackgroundBackfill(symbol, marketType, spec.period, false, false);
+        scheduleBackgroundBackfill(symbol, marketType, spec.period, highPriority, false);
       } else if (nowMs - cached.updatedAtMs >= spec.ttlMs) {
-        scheduleBackgroundBackfill(symbol, marketType, spec.period, false, true);
+        scheduleBackgroundBackfill(symbol, marketType, spec.period, highPriority, true);
       }
     }
   }
@@ -433,6 +446,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       historyInitialTried.add(cacheKey);
 
       const useTipRefresh = refreshOnly && beforeCount >= targetForPeriod;
+      // On HTF (>60s) initial pass, fast /candles returns 80-120 bars in ~1.5s instead of 16s /candles/history stalls
+      const useFastHtfEndpoint = period > 60 && (useTipRefresh || isInitialHistoryPass || beforeCount === 0);
       const histQs = new URLSearchParams({
         symbol,
         marketType,
@@ -441,15 +456,15 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       });
       // Only use `before` cursor once we already have a warm chunk (>= 35 bars);
       // cold streams (< 35 bars) must re-request without `before` so upstream invokes full get_historical_candles.
-      if (!useTipRefresh && !isInitialHistoryPass && earliestSec !== null && beforeCount >= 35 && beforeCount < targetForPeriod) {
+      if (!useFastHtfEndpoint && !useTipRefresh && !isInitialHistoryPass && earliestSec !== null && beforeCount >= 35 && beforeCount < targetForPeriod) {
         histQs.set('before', String(Math.max(1, Math.floor(earliestSec) - 1)));
       }
 
-      const endpoint = useTipRefresh ? '/api/pyquotex/candles' : '/api/pyquotex/candles/history';
+      const endpoint = useFastHtfEndpoint || useTipRefresh ? '/api/pyquotex/candles' : '/api/pyquotex/candles/history';
       const upstream = await proxyJson(
         `${endpoint}?${histQs.toString()}`,
         undefined,
-        BG_HISTORY_TIMEOUT_MS
+        useFastHtfEndpoint || useTipRefresh ? 7_500 : BG_HISTORY_TIMEOUT_MS
       );
       if (!upstream.ok) {
         shortHistoryRetryAfter.set(
@@ -540,7 +555,6 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
   ): Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
     const cacheKey = `${symbol}:${marketType}:${period}`;
     const nowMs = Date.now();
-    lastForegroundFetchAtMs = nowMs;
     const cached = historyCache.get(cacheKey);
     const forceFresh = Boolean(options?.forceFresh);
     const highPriority = Boolean(options?.highPriority);
@@ -634,9 +648,9 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
         let upstream: { ok: true; status: number; data: Record<string, unknown> } | { ok: false; status: number; error: string };
         const histTimeout = options?.historyTimeoutMs ?? HISTORY_TIMEOUT_MS;
         let ranDeepHistory = false;
-        if (preferFastWarmup && !forceFresh && !fast && isShortHistory) {
-          // Fast warm-up path (warmup=1 ONLY): strictly ONE fast /candles?limit=180 call (no stacked second timeout!).
-          // Background backfill smoothly runs deep /candles/history right after warm-up finishes.
+        if ((preferFastWarmup || highPriority) && !forceFresh && !fast && isShortHistory) {
+          // Fast primary load for warm-up and focused chart (~1s via /candles?limit=180);
+          // any still-short depth (<180 bars) backfills cleanly in background via /candles/history without freezing the chart.
           upstream = await proxyJson(
             `/api/pyquotex/candles?${new URLSearchParams({
               symbol,
@@ -1228,8 +1242,54 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       }
     }
 
-    if (period === 60 && allowBackfill && !fast) {
-      enqueueHtfWarmup(check.symbol, check.marketType, 60);
+    if (period === 60 && allowBackfill && (highPriority || !fast)) {
+      enqueueHtfWarmup(check.symbol, check.marketType, 60, highPriority);
+    }
+
+    const finalPayloadCandles = Array.isArray(responsePayload.candles)
+      ? (responsePayload.candles as ReturnType<typeof normalizePyQuotexCandles>)
+      : upstreamCandles;
+    if (finalPayloadCandles.length > 0) {
+      const mtfRecvMs =
+        typeof responsePayload.receivedAtTimestamp === 'number'
+          ? responsePayload.receivedAtTimestamp
+          : Date.now();
+      const mtfNowSec = Math.floor(mtfRecvMs / 1000);
+      const m1Cached = historyCache.get(`${check.symbol}:${check.marketType}:60`);
+      const m1Override =
+        period === 60 && m1Cached && m1Cached.candles.length > finalPayloadCandles.length
+          ? m1Cached.candles.map((c) => ({
+              time: c.time,
+              open: c.open,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+              complete: c.complete,
+            }))
+          : undefined;
+      const simpleBaseCandles = finalPayloadCandles.map((c) => ({
+        time: c.time,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        complete: c.complete,
+      }));
+      const mtf = resolveMultiTimeframeCandles(
+        check.symbol,
+        check.marketType,
+        simpleBaseCandles,
+        period,
+        mtfNowSec,
+        mtfRecvMs,
+        false,
+        m1Override
+      );
+      responsePayload = {
+        ...responsePayload,
+        mtfStatus: mtf.mtfStatus,
+        mtfSummary: mtf.mtfSummary,
+      };
     }
 
     res.json(responsePayload);
@@ -1511,6 +1571,9 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       ? Math.max(50, Math.min(95, Math.floor(minConfidenceRaw)))
       : 68;
     const isWarmup = req.query.warmup === '1' || req.query.warmup === 'true';
+    if (isWarmup) {
+      lastWarmupAtMs = Date.now();
+    }
 
     const previewCacheKey = `${check.symbol}:${check.marketType}:${period}`;
     const upstream = await fetchMergedCandles(check.symbol, check.marketType, period, 200, {

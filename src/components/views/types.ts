@@ -6,6 +6,7 @@ import type {
   SignalFrequencyMode,
 } from '../../services/firebaseClient';
 import type {
+  MtfTimeframeStatus,
   PyQuotexMarketItem,
   PyQuotexMarketType,
   PyQuotexNormalizedCandle,
@@ -68,6 +69,7 @@ export interface SharedViewContext {
   mtgEnabled: boolean;
   onToggleMtg: () => void;
   scanResults: Record<string, MarketScanCandidate>;
+  focusedMtfStatus?: MtfTimeframeStatus[];
   scanNote: string;
   clockWindow: WallClockTenMinWindow | null;
   aiKnowledge: PersistentAiKnowledgeState;
