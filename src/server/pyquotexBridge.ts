@@ -46,7 +46,7 @@ const BG_HISTORY_TIMEOUT_MS = 16_000;
 const MERGED_CACHE_TTL_MS = 15_000;
 const PREVIEW_CACHE_TTL_MS = 20_000;
 const HIGH_PRIORITY_CACHE_TTL_MS = 5_000;
-const STALE_FALLBACK_MAX_MS = 240_000;
+const STALE_FALLBACK_MAX_MS = 420_000;
 const BACKFILL_COOLDOWN_MS = 18_000;
 const BACKFILL_STEP_DELAY_MS = 750;
 const SHORT_HISTORY_BACKOFF_MS = 25_000;
@@ -686,7 +686,15 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
               upstream = await proxyJson(`/api/pyquotex/candles?${tipQs.toString()}`, undefined, 7_500);
             }
           } else {
-            const tipLimit = forceFresh
+            const latestCachedSec =
+              curCached && curCached.candles.length > 0
+                ? curCached.candles[curCached.candles.length - 1].time
+                : null;
+            const gapBarsFromCache =
+              latestCachedSec !== null
+                ? Math.max(0, Math.floor((Math.floor(Date.now() / 1000) - latestCachedSec) / Math.max(period, 1)))
+                : 0;
+            const defaultTip = forceFresh
               ? targetForCall
               : nowPlateau || preferTipOverHistory
               ? isShortHistory
@@ -695,6 +703,10 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
               : isShortHistory
               ? 120
               : 35;
+            const tipLimit =
+              !forceFresh && gapBarsFromCache > 20
+                ? Math.min(targetForPeriod, Math.max(defaultTip, gapBarsFromCache + 15))
+                : defaultTip;
             const qs = new URLSearchParams({
               symbol,
               marketType,
@@ -1230,7 +1242,8 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     basePeriod: number,
     nowSec: number,
     recvMs: number,
-    enqueueWarmup = true
+    enqueueWarmup = true,
+    fullM1CandlesOverride?: Candle[]
   ) {
     if (enqueueWarmup) {
       enqueueHtfWarmup(symbol, marketType, basePeriod);
@@ -1246,9 +1259,17 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
     });
 
     const m1Cache = historyCache.get(`${symbol}:${marketType}:60`);
+    const overrideM1 =
+      fullM1CandlesOverride && fullM1CandlesOverride.length >= baseCandles.length
+        ? fullM1CandlesOverride
+        : null;
     const m1Candles: Candle[] =
-      basePeriod === 60
-        ? baseCandles
+      overrideM1
+        ? overrideM1
+        : basePeriod === 60
+        ? m1Cache && m1Cache.candles.length > baseCandles.length
+          ? m1Cache.candles.map(toSimple)
+          : baseCandles
         : m1Cache && m1Cache.candles.length > 0
         ? m1Cache.candles.map(toSimple)
         : [];
@@ -1565,7 +1586,23 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       }
     }
 
-    const structure = analyzeMarketStructure(analysisCandles, { swingSpan: 2 });
+    const fullNormalizedCandles: Candle[] = normalized.map((c) => ({
+      time: c.time,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+      complete: c.complete,
+    }));
+    const fullCandlesForAnalysis =
+      converted.ok && normalized.length > analysisCandles.length
+        ? normalized
+        : analysisCandles;
+    const blueprintCandles: Candle[] =
+      converted.ok && fullNormalizedCandles.length > converted.candles.length
+        ? fullNormalizedCandles
+        : converted.candles;
+    const structure = analyzeMarketStructure(fullCandlesForAnalysis, { swingSpan: 2 });
 
     if (!converted.ok) {
       const blockedSignal = evaluatePyQuotexSignal({
@@ -1592,6 +1629,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       return;
     }
 
+    // Use full validated 1m history for MTF status & HTF resampling without queuing 25+ background HTF jobs during scans
     const mtf = resolveMultiTimeframeCandles(
       check.symbol,
       check.marketType,
@@ -1599,11 +1637,12 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       period,
       nowSec,
       recvMs,
-      !isWarmup
+      false,
+      period === 60 ? fullNormalizedCandles : undefined
     );
 
     const card = analyzeOtcMarket({
-      symbolInfo: toPyQuotexSymbolInfo(check.symbol, check.marketType, converted.candles, 85),
+      symbolInfo: toPyQuotexSymbolInfo(check.symbol, check.marketType, fullCandlesForAnalysis, 85),
       candlesByTf: mtf.candlesByTf,
       delayedMinutes: 0,
       minConfidenceScore: minConfidence,
@@ -1679,7 +1718,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
 
     const payoutQuery = Number(req.query.payout ?? 80);
     const blueprint = evaluateOtcBlueprintSnapshot({
-      candles: converted.candles,
+      candles: blueprintCandles,
       periodSec: period,
       cutoffSec: nowSec,
       payoutPct: Number.isFinite(payoutQuery) && payoutQuery > 0 ? payoutQuery : 80,
@@ -1696,7 +1735,7 @@ export function registerPyQuotexBridge(app: Express, httpServer: HttpServer): vo
       ok: true,
       engineBlocked: false,
       engineModified: false,
-      candleCount: converted.candles.length,
+      candleCount: Math.max(converted.candles.length, fullNormalizedCandles.length),
       historyAttempted,
       historyPlateaued,
       currentPrice: latestClose,

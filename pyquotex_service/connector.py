@@ -112,7 +112,7 @@ class PyQuotexConnector:
         self._availability_cache: Dict[str, Dict[str, bool]] = {}
         self._asset_verify_cache: Dict[Tuple[str, str], Tuple[int, bool, Optional[str]]] = {}
         self._candle_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
-        self._MAX_CACHE_KEYS: int = 40
+        self._MAX_CACHE_KEYS: int = 160
         self._MAX_CACHED_CANDLES: int = 480
 
     @property
@@ -639,10 +639,11 @@ class PyQuotexConnector:
             cached_existing = self._candle_cache.get((symbol, period), [])
             now_sec = int(time.time())
             recv_ms = int(time.time() * 1000)
-            # When cache is already warm (>=180) on a normal poll, fetch a fast tip slice instead of huge offset
+            # When cache is already warm (>=180) on a normal poll, fetch only the missing tail gap (25..60 bars)
             if before is None:
                 if not deep_history and len(cached_existing) >= 180:
-                    primary_count = min(bounded_limit, 25)
+                    gap_bars = max(0, (now_sec - int(cached_existing[-1]["time"])) // max(period, 1))
+                    primary_count = min(bounded_limit, max(25, min(60, gap_bars + 8)))
                 else:
                     primary_count = min(bounded_limit, 180) if not deep_history else min(bounded_limit, 240)
                 raw_candles: Any = []
